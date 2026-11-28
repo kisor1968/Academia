@@ -1,0 +1,10 @@
+streamlit>=1.36
+pandas
+reportlab
+pypdf
+pytesseract
+pdf2image
+pillow
+requests
+tzdata
+pypdfium2

@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from functools import wraps
@@ -69,7 +70,6 @@ DEPARTMENTS = [
     "Sanskrit", "Economics", "Sociology", "Education", "Physics", "Chemistry",
     "Mathematics", "Electronics", "Computer Science", "Botany", "Zoology",
     "Food & Nutrition", "Commerce", "Library Science",
-    "CVAC", "IDC", "AECC",
 ]
 
 QUESTION_TYPES = {
@@ -90,6 +90,20 @@ MATERIAL_CATEGORIES = {
 }
 MATERIAL_EXTS = ["pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "txt", "png", "jpg", "jpeg", "zip"]
 MAX_MATERIAL_MB = 25
+
+# Departmental library (accession, circulation, fines)
+LIBRARY_CATEGORIES = [
+    "Textbook", "Reference", "Journal", "Magazine", "Thesis / Dissertation",
+    "Question Bank", "General", "Other",
+]
+DEFAULT_LIBRARY_SETTINGS = {
+    "loan_days": 14,
+    "max_books_per_member": 3,
+    "fine_per_day": 2.0,          # INR per day overdue
+    "renewal_limit": 1,
+    "currency": "₹",
+    "accession_prefix": "",       # empty → use department slug upper, e.g. PHY-
+}
 # Tests, timing, student login, backups
 TIMEZONE = "Asia/Kolkata"                         # all dates/times are shown and compared in this zone
 LATE_GRACE_SECONDS = 120                          # a submission this long after the deadline is still "on time"
@@ -97,27 +111,6 @@ PIN_ITERATIONS = 100_000                          # PBKDF2 rounds for 6-digit st
 STUDENT_SESSION_HOURS = 3
 BACKUP_EVERY_HOURS = 24                           # automatic backup if the newest one is older than this
 KEEP_BACKUPS = 15
-
-# Departmental library
-LIBRARY_DEFAULTS = {
-    "accession_prefix": "",                       # empty = first 3 letters of the department, e.g. PHY-00001
-    "loan_days": {"student": 14, "teacher": 30, "staff": 30},
-    "max_books": {"student": 3, "teacher": 10, "staff": 5},
-    "fine_per_day": 1.0,                          # rupees per overdue day
-    "grace_days": 0,
-    "max_renewals": 2,
-    "hold_days": 3,                               # how long a returned book is kept aside for the person who reserved it
-    "cap_fine_at_price": True,                    # a fine never exceeds the price of the book
-    "block_if_overdue": True,                     # no new issue while the member has an overdue book
-    "block_if_unpaid_fine": True,                 # no new issue while the member has an unpaid fine
-}
-LIB_MEMBER_TYPES = {"student": "Student", "teacher": "Teacher", "staff": "Staff"}
-LIB_RESOURCE_TYPES = ["Book", "Reference book", "Journal / Periodical", "Thesis / Project", "CD / DVD", "Other"]
-LIB_SOURCES = ["Purchase", "Donation / Gift", "Exchange", "Grant / Project", "Other"]
-LIB_LANGUAGES = ["English", "Bengali", "Hindi", "Sanskrit", "Other"]
-LIB_CONDITIONS = ["Good", "Fair", "Poor"]
-LIB_BOOK_STATUSES = ["In library", "Lost", "Withdrawn"]
-LIB_REQUEST_STATUSES = ["New", "Approved", "Ordered", "Received", "Rejected"]
 
 SEMESTERS = ["General"] + [str(i) for i in range(1, 9)]
 
@@ -143,358 +136,6 @@ MIN_PASSWORD_LEN = 10
 # TRANSLATIONS_BN — Bengali wording for the portal. Edit freely - keys are the exact English texts used in the code.
 # ======================================================================
 BN = {
-    "English": "ইংরেজি",
-    "Bengali": "বাংলা",
-    "Sanskrit": "সংস্কৃত",
-    "Hindi": "হিন্দি",
-    "Author(s)": "লেখক",
-    "Edition": "সংস্করণ",
-    "Volume": "খণ্ড",
-    "Publisher": "প্রকাশক",
-    "Place of publication": "প্রকাশনার স্থান",
-    "Year": "সাল",
-    "Pages": "পৃষ্ঠা",
-    "ISBN": "ISBN",
-    "Class No.": "শ্রেণি নম্বর",
-    "Book No.": "বই নম্বর",
-    "Subject": "বিষয়",
-    "Keywords": "সূচক শব্দ",
-    "Language": "ভাষা",
-    "Availability": "প্রাপ্যতা",
-    "{0} title(s) · {1} copies in the department library": "{0}টি বই (শিরোনাম) · বিভাগীয় গ্রন্থাগারে মোট {1}টি কপি",
-    "Open a book to see its details": "বিস্তারিত দেখতে একটি বই বেছে নিন",
-    "##### 📚 Copies": "##### 📚 কপিসমূহ",
-    "##### 💻 Digital copy": "##### 💻 ডিজিটাল কপি",
-    "Books with you": "আপনার কাছে থাকা বই",
-    "Unpaid fines": "অনাদায়ী জরিমানা",
-    "Loan period": "ধারের মেয়াদ",
-    "{0} days": "{0} দিন",
-    "##### 📗 Books you have now": "##### 📗 এখন আপনার কাছে যে বইগুলো আছে",
-    "Cannot find a book? Suggest it — the librarian reviews every request.": "বই খুঁজে পাচ্ছেন না? প্রস্তাব করুন — গ্রন্থাগারিক প্রতিটি অনুরোধ দেখেন।",
-    "📖 Departmental Library": "📖 বিভাগীয় গ্রন্থাগার",
-    "Department of {0} — search the catalogue, read digital copies, reserve and request books": "{0} বিভাগ — ক্যাটালগ খুঁজুন, ডিজিটাল কপি পড়ুন, বই সংরক্ষণ ও অনুরোধ করুন",
-    "The library catalogue of this department is empty. Please check back later.": "এই বিভাগের গ্রন্থাগার ক্যাটালগ এখনও ফাঁকা। পরে আবার দেখুন।",
-    "No book matches your search.": "আপনার খোঁজের সঙ্গে কোনো বই মেলেনি।",
-    "📖 Read online": "📖 অনলাইনে পড়ুন",
-    "This digital copy can be read online only.": "এই ডিজিটাল কপি শুধু অনলাইনে পড়া যাবে।",
-    "Sign in with your roll number and PIN (on the Take Assessment page) to see your library account.": "গ্রন্থাগারের অ্যাকাউন্ট দেখতে রোল নম্বর ও পিন দিয়ে লগইন করুন (মূল্যায়নে অংশ নিন পাতায়)।",
-    "You are not a library member yet. Please ask the librarian to register you.": "আপনি এখনও গ্রন্থাগারের সদস্য নন। গ্রন্থাগারিককে বলুন আপনাকে নিবন্ধন করতে।",
-    "Renew a book": "বই নবায়ন করুন",
-    "🔄 Renew": "🔄 নবায়ন",
-    "You have no books issued.": "আপনার নামে কোনো বই ইস্যু করা নেই।",
-    "##### 📌 Your reservations": "##### 📌 আপনার সংরক্ষণসমূহ",
-    "##### 🕘 Your borrowing history": "##### 🕘 আপনার ধার নেওয়ার ইতিহাস",
-    "Title of the book": "বইয়ের নাম",
-    "Why do you need it? (optional)": "কেন দরকার? (ঐচ্ছিক)",
-    "📨 Send request": "📨 অনুরোধ পাঠান",
-    "Copies": "কপি",
-    "Available": "প্রাপ্য",
-    "Accession No.": "অ্যাকসেশন নম্বর",
-    "Copy": "কপি নং",
-    "Location": "অবস্থান",
-    "Due date": "ফেরতের নির্ধারিত তারিখ",
-    "📌 Reserve this book": "📌 বইটি সংরক্ষণ করুন",
-    "All copies are issued. Sign in with your roll number and PIN to reserve this book.": "সব কপি ইস্যু হয়ে গেছে। বইটি সংরক্ষণ করতে রোল নম্বর ও পিন দিয়ে লগইন করুন।",
-    "Issued": "ইস্যুর তারিখ",
-    "Days late": "দেরির দিন",
-    "Fine so far": "এখন পর্যন্ত জরিমানা",
-    "Cancel": "বাতিল করুন",
-    "Your name and roll number": "আপনার নাম ও রোল নম্বর",
-    "Please type the title of the book.": "বইয়ের নামটি লিখুন।",
-    "🔍 Catalogue": "🔍 ক্যাটালগ",
-    "👤 My Library Account": "👤 আমার গ্রন্থাগার অ্যাকাউন্ট",
-    "📝 Request a Book": "📝 বইয়ের অনুরোধ",
-    "All subjects": "সব বিষয়",
-    "All languages": "সব ভাষা",
-    "All books": "সব বই",
-    "Available now": "এখন পাওয়া যাবে",
-    "Preview not available for this digital copy.": "এই ডিজিটাল কপির প্রিভিউ দেখানো যাচ্ছে না।",
-    "waiting": "অপেক্ষায়",
-    "Returned": "ফেরত দেওয়ার তারিখ",
-    "Fine": "জরিমানা",
-    "Please wait a minute before sending another request.": "আরেকটি অনুরোধ পাঠানোর আগে এক মিনিট অপেক্ষা করুন।",
-    "Thank you! Your request has been sent to the librarian.": "ধন্যবাদ! আপনার অনুরোধ গ্রন্থাগারিকের কাছে পাঠানো হয়েছে।",
-    "Search title, author, subject, ISBN or accession no.": "নাম, লেখক, বিষয়, ISBN বা অ্যাকসেশন নম্বর খুঁজুন",
-    "ready for you until {0}": "{0} পর্যন্ত আপনার জন্য রাখা আছে",
-    "Members": "সদস্য",
-    "👥 Add all students of the class list as members": "👥 ক্লাসের তালিকার সব শিক্ষার্থীকে সদস্য করুন",
-    "#### ➕ Add a member": "#### ➕ সদস্য যোগ করুন",
-    "Books issued now": "এখন ইস্যু করা বই",
-    "Overdue books": "মেয়াদোত্তীর্ণ বই",
-    "#### ⏰ Overdue books": "#### ⏰ মেয়াদোত্তীর্ণ বই",
-    "#### 💰 Unpaid fines": "#### 💰 অনাদায়ী জরিমানা",
-    "#### 📌 Reservations": "#### 📌 সংরক্ষণসমূহ",
-    "#### 📝 Book requests from readers": "#### 📝 পাঠকদের বইয়ের অনুরোধ",
-    "Titles": "শিরোনাম",
-    "Copies (accessions)": "কপি (অ্যাকসেশন)",
-    "Issued now": "এখন ইস্যু",
-    "Lost": "হারানো",
-    "Withdrawn": "বাতিল",
-    "Total value of books": "বইয়ের মোট মূল্য",
-    "Fines collected": "আদায় হওয়া জরিমানা",
-    "**Books by subject**": "**বিষয় অনুযায়ী বই**",
-    "#### 📥 Downloads": "#### 📥 ডাউনলোড",
-    "📥 Accession register (CSV)": "📥 অ্যাকসেশন রেজিস্টার (CSV)",
-    "🏛️ Library Desk": "🏛️ গ্রন্থাগার ডেস্ক",
-    "Department of {0} — issue, return, members, fines and reports": "{0} বিভাগ — ইস্যু, ফেরত, সদস্য, জরিমানা ও প্রতিবেদন",
-    "#### 📤 Issue a book": "#### 📤 বই ইস্যু করুন",
-    "✅ Issue": "✅ ইস্যু করুন",
-    "#### 📥 Return or renew a book": "#### 📥 বই ফেরত নিন বা নবায়ন করুন",
-    "{0} new member(s) added.": "{0} জন নতুন সদস্য যোগ হয়েছে।",
-    "Select member": "সদস্য বেছে নিন",
-    "🗑️ Delete member": "🗑️ সদস্য মুছুন",
-    "Member ID (roll number / staff ID)": "সদস্য আইডি (রোল নম্বর / কর্মী আইডি)",
-    "Member type": "সদস্যের ধরন",
-    "Semester / Designation (optional)": "সেমিস্টার / পদ (ঐচ্ছিক)",
-    "Add member": "সদস্য যোগ করুন",
-    "📥 Download overdue list (CSV)": "📥 মেয়াদোত্তীর্ণ তালিকা ডাউনলোড করুন (CSV)",
-    "No overdue books 🎉": "কোনো মেয়াদোত্তীর্ণ বই নেই 🎉",
-    "Select a fine": "একটি জরিমানা বেছে নিন",
-    "💵 Mark as paid": "💵 পরিশোধিত চিহ্নিত করুন",
-    "🤝 Waive the fine": "🤝 জরিমানা মকুব করুন",
-    "No unpaid fines.": "কোনো অনাদায়ী জরিমানা নেই।",
-    "Select a reservation": "একটি সংরক্ষণ বেছে নিন",
-    "Cancel this reservation": "এই সংরক্ষণ বাতিল করুন",
-    "No active reservations.": "কোনো সক্রিয় সংরক্ষণ নেই।",
-    "Select a request": "একটি অনুরোধ বেছে নিন",
-    "New status": "নতুন অবস্থা",
-    "Remark (optional)": "মন্তব্য (ঐচ্ছিক)",
-    "💾 Update request": "💾 অনুরোধ হালনাগাদ করুন",
-    "No requests yet.": "এখনও কোনো অনুরোধ নেই।",
-    "The accession register is empty.": "অ্যাকসেশন রেজিস্টার ফাঁকা।",
-    "**Most borrowed books**": "**সবচেয়ে বেশি ধার নেওয়া বই**",
-    "**Books issued per month**": "**মাসওয়ারি ইস্যু করা বই**",
-    "📥 Circulation history (CSV)": "📥 লেনদেনের ইতিহাস (CSV)",
-    "This book is not currently issued.": "এই বইটি এখন ইস্যু করা নেই।",
-    "**{0}**\n\nIssued to **{1}** ({2}) on {3} · due **{4}** · renewals: {5}": "**{0}**\n\n**{1}** ({2})-কে {3} তারিখে ইস্যু · ফেরতের তারিখ **{4}** · নবায়ন: {5} বার",
-    "↩️ Return": "↩️ ফেরত নিন",
-    "✅ Unblock": "✅ আনব্লক করুন",
-    "⛔ Block": "⛔ ব্লক করুন",
-    "Enter a member ID and a name.": "সদস্য আইডি ও নাম লিখুন।",
-    "Member ID": "সদস্য আইডি",
-    "🔁 Issue / Return": "🔁 ইস্যু / ফেরত",
-    "👥 Members": "👥 সদস্য",
-    "⏰ Overdue & Fines": "⏰ মেয়াদোত্তীর্ণ ও জরিমানা",
-    "📌 Reservations & Requests": "📌 সংরক্ষণ ও অনুরোধ",
-    "📊 Reports": "📊 প্রতিবেদন",
-    "Accession No. (scan or type)": "অ্যাকসেশন নম্বর (স্ক্যান করুন বা লিখুন)",
-    "👤 {0} · {1} · books out: {2}/{3} · unpaid fines: ₹{4:.2f}": "👤 {0} · {1} · বই নিয়েছেন: {2}/{3} · অনাদায়ী জরিমানা: ₹{4:.2f}",
-    "Member not found.": "সদস্যকে পাওয়া যায়নি।",
-    "Overdue by {0} day(s). Fine: ₹{1:.2f}": "{0} দিন দেরি। জরিমানা: ₹{1:.2f}",
-    "Fine collected now": "জরিমানা এখনই আদায় হয়েছে",
-    "⚠️ Mark this book as lost": "⚠️ বইটি হারিয়ে গেছে বলে চিহ্নিত করুন",
-    "I confirm the book is lost": "আমি নিশ্চিত করছি বইটি হারিয়ে গেছে",
-    "Mark as lost": "হারানো হিসেবে চিহ্নিত করুন",
-    "📌 Reserved for {0} — keep this book aside.": "📌 {0}-এর জন্য সংরক্ষিত — বইটি আলাদা করে রাখুন।",
-    "Books out": "নেওয়া বই",
-    "A member with this ID already exists.": "এই আইডির একজন সদস্য আগেই আছেন।",
-    "Loan": "লেনদেন",
-    "Placed": "সংরক্ষণের তারিখ",
-    "Keep until": "রাখা হবে পর্যন্ত",
-    "Request": "অনুরোধ নং",
-    "Requested by": "অনুরোধকারী",
-    "Remark": "মন্তব্য",
-    "This member still has books issued.": "এই সদস্যের নামে এখনও বই ইস্যু করা আছে।",
-    "Active": "সক্রিয়",
-    "Blocked": "ব্লক করা",
-    "Ready (kept aside)": "প্রস্তুত (আলাদা করে রাখা)",
-    "Waiting": "অপেক্ষায়",
-    "Title *": "নাম *",
-    "Subtitle": "উপনাম",
-    "Author(s) *": "লেখক *",
-    "Source": "উৎস",
-    "Vendor / Donor": "সরবরাহকারী / দাতা",
-    "Price (₹)": "মূল্য (₹)",
-    "Bill No.": "বিল নম্বর",
-    "Bill date (YYYY-MM-DD)": "বিলের তারিখ (YYYY-MM-DD)",
-    "Shelf / Location": "তাক / অবস্থান",
-    "Condition": "অবস্থা",
-    "Remarks": "মন্তব্য",
-    "Next accession number: **{0}**. Leave the accession box empty to use it.": "পরবর্তী অ্যাকসেশন নম্বর: **{0}**। এটি ব্যবহার করতে অ্যাকসেশন ঘরটি ফাঁকা রাখুন।",
-    "Saved: {0}": "সংরক্ষিত: {0}",
-    "Import an existing accession register. The first row must contain the column names (download the template).": "বিদ্যমান অ্যাকসেশন রেজিস্টার আমদানি করুন। প্রথম সারিতে কলামের নাম থাকতে হবে (টেমপ্লেট ডাউনলোড করুন)।",
-    "Upload the register (CSV)": "রেজিস্টার আপলোড করুন (CSV)",
-    "Accessions shown": "দেখানো অ্যাকসেশন",
-    "Select an accession to edit": "সম্পাদনার জন্য একটি অ্যাকসেশন বেছে নিন",
-    "#### ✏️ Edit {0}": "#### ✏️ {0} সম্পাদনা",
-    "Add more copies of this title": "এই বইয়ের আরও কপি যোগ করুন",
-    "➕ Add copies": "➕ কপি যোগ করুন",
-    "🗑️ Delete this accession": "🗑️ এই অ্যাকসেশন মুছুন",
-    "Print barcode labels (24 per A4 page) to stick on the books. A barcode scanner types the accession number into the Library Desk.": "বইয়ে লাগানোর জন্য বারকোড লেবেল ছাপুন (প্রতি A4 পাতায় ২৪টি)। বারকোড স্ক্যানার অ্যাকসেশন নম্বর গ্রন্থাগার ডেস্কে নিজেই লিখে দেয়।",
-    "From accession": "এই অ্যাকসেশন থেকে",
-    "To accession": "এই অ্যাকসেশন পর্যন্ত",
-    "{0} label(s) will be printed.": "{0}টি লেবেল ছাপা হবে।",
-    "🏷️ Create the label sheet": "🏷️ লেবেলের পাতা তৈরি করুন",
-    "🗂️ Library Stock": "🗂️ গ্রন্থাগার ভান্ডার",
-    "Department of {0} — accession register, new books, labels and lending rules": "{0} বিভাগ — অ্যাকসেশন রেজিস্টার, নতুন বই, লেবেল ও ধার দেওয়ার নিয়ম",
-    "Classification number, e.g. DDC 530": "শ্রেণিবিন্যাস নম্বর, যেমন DDC 530",
-    "Accession No. (optional)": "অ্যাকসেশন নম্বর (ঐচ্ছিক)",
-    "Date of accession": "অ্যাকসেশনের তারিখ",
-    "Number of copies": "কপির সংখ্যা",
-    "Digital copy (PDF) — optional": "ডিজিটাল কপি (PDF) — ঐচ্ছিক",
-    "Readers may download it": "পাঠকরা ডাউনলোড করতে পারবেন",
-    "💾 Save to the accession register": "💾 অ্যাকসেশন রেজিস্টারে সংরক্ষণ করুন",
-    "📥 Import books": "📥 বই আমদানি করুন",
-    "Imported {0} accession(s).": "{0}টি অ্যাকসেশন আমদানি হয়েছে।",
-    "Book status": "বইয়ের অবস্থা",
-    "Can be issued to readers": "পাঠকদের ইস্যু করা যাবে",
-    "Digital copy (PDF) — add or replace": "ডিজিটাল কপি (PDF) — যোগ বা বদলান",
-    "Added: {0}": "যোগ হয়েছে: {0}",
-    "⬇️ Download labels (PDF)": "⬇️ লেবেল ডাউনলোড করুন (PDF)",
-    "##### 📏 Lending rules": "##### 📏 ধার দেওয়ার নিয়ম",
-    "Fine per day (₹)": "প্রতিদিনের জরিমানা (₹)",
-    "Grace days": "অতিরিক্ত ছাড়ের দিন",
-    "Max renewals": "সর্বোচ্চ নবায়ন",
-    "Reservation kept (days)": "সংরক্ষণ রাখা হবে (দিন)",
-    "A fine never exceeds the price of the book": "জরিমানা কখনো বইয়ের মূল্যের বেশি হবে না",
-    "Do not issue to a member who has an overdue book": "মেয়াদোত্তীর্ণ বই থাকলে নতুন বই ইস্যু করবেন না",
-    "Do not issue to a member who has an unpaid fine": "অনাদায়ী জরিমানা থাকলে নতুন বই ইস্যু করবেন না",
-    "Accession number prefix": "অ্যাকসেশন নম্বরের উপসর্গ",
-    "💾 Save the rules": "💾 নিয়মগুলো সংরক্ষণ করুন",
-    "Saved.": "সংরক্ষিত হয়েছে।",
-    "Title and author are required.": "নাম ও লেখক আবশ্যক।",
-    "The digital copy is larger than {0} MB.": "ডিজিটাল কপিটি {0} MB-এর চেয়ে বড়।",
-    "No rows found. Check the first (header) row.": "কোনো সারি পাওয়া যায়নি। প্রথম (শিরোনাম) সারিটি দেখে নিন।",
-    "Importing…": "আমদানি হচ্ছে…",
-    "Price": "মূল্য",
-    "Loan days — {0}": "ধারের দিন — {0}",
-    "Max books — {0}": "সর্বোচ্চ বই — {0}",
-    "Empty = first three letters of the department, e.g. PHY": "ফাঁকা = বিভাগের প্রথম তিন অক্ষর, যেমন PHY",
-    "➕ Add a book": "➕ বই যোগ করুন",
-    "📥 Bulk import": "📥 একসঙ্গে আমদানি",
-    "🗂️ Accession register": "🗂️ অ্যাকসেশন রেজিস্টার",
-    "🏷️ Labels": "🏷️ লেবেল",
-    "⚙️ Lending rules": "⚙️ ধার দেওয়ার নিয়ম",
-    "Accession number {0} already exists.": "অ্যাকসেশন নম্বর {0} আগেই আছে।",
-    "This book has lending history, so it cannot be deleted. Set its status to Withdrawn instead.": "এই বইয়ের ধারের ইতিহাস আছে, তাই মুছে ফেলা যাবে না। এর অবস্থা ‘বাতিল’ করুন।",
-    "{0} row(s) skipped:": "{0}টি সারি বাদ গেছে:",
-    "Search the register": "রেজিস্টারে খুঁজুন",
-    "Accession number {0} was not found.": "অ্যাকসেশন নম্বর {0} পাওয়া যায়নি।",
-    "This book is marked as {0}, so it cannot be issued.": "বইটি ‘{0}’ হিসেবে চিহ্নিত, তাই ইস্যু করা যাবে না।",
-    "This is a reference book — it can be read in the library only.": "এটি একটি রেফারেন্স বই — শুধু গ্রন্থাগারে পড়া যাবে।",
-    "This book is already issued to {0}.": "বইটি আগেই {0}-কে ইস্যু করা হয়েছে।",
-    "Member {0} was not found. Add the member first.": "সদস্য {0} পাওয়া যায়নি। আগে সদস্য যোগ করুন।",
-    "This member is blocked.": "এই সদস্য ব্লক করা আছেন।",
-    "{0} has reached the limit of {1} book(s).": "{0} সর্বোচ্চ {1}টি বইয়ের সীমায় পৌঁছেছেন।",
-    "{0} has an overdue book. Return it first.": "{0}-এর একটি বই মেয়াদোত্তীর্ণ। আগে সেটি ফেরত দিন।",
-    "{0} has an unpaid fine of ₹{1:.2f}. Collect or waive it first.": "{0}-এর ₹{1:.2f} জরিমানা অনাদায়ী। আগে আদায় বা মকুব করুন।",
-    "This title is kept aside for {0} (reserved).": "এই বইটি {0}-এর জন্য আলাদা করে রাখা আছে (সংরক্ষিত)।",
-    "Issued to {0}. Due on {1}.": "{0}-কে ইস্যু করা হয়েছে। ফেরতের তারিখ {1}।",
-    "Returned from {0}.": "{0}-এর কাছ থেকে ফেরত নেওয়া হয়েছে।",
-    "No more renewals allowed ({0}).": "আর নবায়ন করা যাবে না ({0})।",
-    "An overdue book cannot be renewed. Return it and pay the fine.": "মেয়াদোত্তীর্ণ বই নবায়ন করা যায় না। ফেরত দিন এবং জরিমানা দিন।",
-    "This title is reserved by another reader, so it cannot be renewed.": "বইটি অন্য একজন পাঠক সংরক্ষণ করেছেন, তাই নবায়ন করা যাবে না।",
-    "Renewed. New due date: {0}.": "নবায়ন হয়েছে। নতুন ফেরতের তারিখ: {0}।",
-    "Marked as lost. Charge: ₹{0:.2f}.": "হারানো হিসেবে চিহ্নিত। ক্ষতিপূরণ: ₹{0:.2f}।",
-    "You already have this title issued or reserved.": "এই বইটি আপনার নামে আগেই ইস্যু বা সংরক্ষিত আছে।",
-    "A copy is available now — ask the librarian to issue it.": "এখন একটি কপি পাওয়া যাচ্ছে — গ্রন্থাগারিককে ইস্যু করতে বলুন।",
-    "Reserved. The librarian will keep a copy aside when it is returned.": "সংরক্ষিত হয়েছে। ফেরত এলে গ্রন্থাগারিক একটি কপি আলাদা করে রাখবেন।",
-    "Staff": "কর্মী",
-    "Book": "বই",
-    "Reference book": "রেফারেন্স বই",
-    "Journal / Periodical": "জার্নাল / সাময়িকী",
-    "Thesis / Project": "থিসিস / প্রকল্প",
-    "CD / DVD": "সিডি / ডিভিডি",
-    "Other": "অন্যান্য",
-    "Purchase": "ক্রয়",
-    "Donation / Gift": "দান / উপহার",
-    "Exchange": "বিনিময়",
-    "Grant / Project": "অনুদান / প্রকল্প",
-    "Hindi": "হিন্দি",
-    "Good": "ভালো",
-    "Fair": "মোটামুটি",
-    "Poor": "খারাপ",
-    "In library": "গ্রন্থাগারে আছে",
-    "New": "নতুন",
-    "Approved": "অনুমোদিত",
-    "Ordered": "অর্ডার করা হয়েছে",
-    "Received": "পাওয়া গেছে",
-    "Rejected": "বাতিল",
-    "Reference only": "শুধু রেফারেন্স",
-    "Question picture (optional) — for formulas, graphs or diagrams": "প্রশ্নের ছবি (ঐচ্ছিক) — সূত্র, গ্রাফ বা চিত্রের জন্য",
-    "Add or replace the question picture (optional)": "প্রশ্নের ছবি যোগ বা বদলান (ঐচ্ছিক)",
-    "Remove the current picture": "বর্তমান ছবিটি সরান",
-    "That picture could not be read. Please upload a PNG or JPG.": "ছবিটি পড়া যায়নি। অনুগ্রহ করে PNG বা JPG আপলোড করুন।",
-    "🧮 Math & formula helper — type formulas and see them instantly (free)": "🧮 গণিত ও সূত্র সহায়ক — সূত্র লিখুন, সঙ্গে সঙ্গে দেখুন (বিনামূল্যে)",
-    "Write a formula between dollar signs, for example $\\frac{a}{b}$. Students then see a proper fraction. Choose a template below, change it, and press Add.": "ডলার চিহ্নের মাঝে সূত্র লিখুন, যেমন $\\frac{a}{b}$। তাহলে শিক্ষার্থীরা সঠিক ভগ্নাংশ দেখবে। নিচ থেকে একটি টেমপ্লেট বেছে বদলান, তারপর যোগ করুন চাপুন।",
-    "Template": "টেমপ্লেট",
-    "Formula (LaTeX)": "সূত্র (LaTeX)",
-    "**Preview:**": "**প্রিভিউ:**",
-    "Found {0} question(s) in {1}. Untick any you do not want and check the numbers.": "{1}-এ {0}টি প্রশ্ন পাওয়া গেছে। যেগুলো চান না তার টিক তুলে দিন এবং নম্বরগুলো দেখে নিন।",
-    "💾 Save the selected questions": "💾 নির্বাচিত প্রশ্নগুলো সংরক্ষণ করুন",
-    "Papers with formulas, fractions or diagrams cannot be turned into clean text by any free tool. Choose **As pictures**: each question is cut out of the paper exactly as it looks, so no formula can break. (You can still type a text version of any question afterwards.)": "সূত্র, ভগ্নাংশ বা চিত্রযুক্ত প্রশ্নপত্র কোনো বিনামূল্যের টুল দিয়েই পরিষ্কার লেখায় রূপান্তর করা যায় না। **ছবি হিসেবে** বেছে নিন: প্রতিটি প্রশ্ন প্রশ্নপত্র থেকে হুবহু যেমন দেখায় তেমনই কেটে নেওয়া হয়, তাই কোনো সূত্র ভাঙে না। (পরে যেকোনো প্রশ্নের লেখা সংস্করণও টাইপ করতে পারবেন।)",
-    "How should the questions be imported?": "প্রশ্নগুলো কীভাবে আমদানি হবে?",
-    "🔎 Find the questions": "🔎 প্রশ্নগুলো খুঁজুন",
-    "No questions could be found in this file.": "এই ফাইলে কোনো প্রশ্ন পাওয়া যায়নি।",
-    "Question numbers were not detected, so each page became one question.": "প্রশ্নের নম্বর শনাক্ত করা যায়নি, তাই প্রতিটি পাতা একটি করে প্রশ্ন হয়েছে।",
-    "Include": "অন্তর্ভুক্ত করুন",
-    "Cutting the questions out of the paper…": "প্রশ্নপত্র থেকে প্রশ্নগুলো কেটে নেওয়া হচ্ছে…",
-    "⚠️ This PDF seems to contain formulas or special symbols. As text they will break — please choose **As pictures** above.": "⚠️ এই PDF-এ সূত্র বা বিশেষ চিহ্ন আছে বলে মনে হচ্ছে। লেখা হিসেবে আমদানি করলে সেগুলো ভেঙে যাবে — ওপরে **ছবি হিসেবে** বেছে নিন।",
-    "🖼️ As pictures (best for formulas and diagrams)": "🖼️ ছবি হিসেবে (সূত্র ও চিত্রের জন্য সেরা)",
-    "📝 As text (plain questions only)": "📝 লেখা হিসেবে (শুধু সাধারণ প্রশ্নের জন্য)",
-    "Fraction": "ভগ্নাংশ",
-    "Power (superscript)": "ঘাত (উপরের সংখ্যা)",
-    "Subscript": "নিম্নলিপি (নিচের সংখ্যা)",
-    "Square root": "বর্গমূল",
-    "nth root": "n-তম মূল",
-    "Integral": "সমাকলন",
-    "Sum": "যোগফল (সিগমা)",
-    "Limit": "সীমা",
-    "Derivative": "অন্তরকলন",
-    "Partial derivative": "আংশিক অন্তরকলন",
-    "Vector": "ভেক্টর",
-    "Dot and cross product": "ডট ও ক্রস গুণফল",
-    "Greek letters": "গ্রিক অক্ষর",
-    "Signs": "চিহ্ন",
-    "Degree and units": "ডিগ্রি ও এককসমূহ",
-    "Matrix": "ম্যাট্রিক্স",
-    "Chemical formula": "রাসায়নিক সংকেত",
-    "See the question picture below.": "প্রশ্নটি নিচের ছবিতে দেখুন।",
-    "Some formulas may have been read incorrectly. Check each question, or re-import this paper As pictures.": "কিছু সূত্র ভুলভাবে পড়া হয়ে থাকতে পারে। প্রতিটি প্রশ্ন দেখে নিন, অথবা এই প্রশ্নপত্র ছবি হিসেবে আবার আমদানি করুন।",
-    "CVAC": "CVAC",
-    "IDC": "IDC",
-    "AECC": "AECC",
-    "🔍 Preview Material": "🔍 সামগ্রী প্রিভিউ দেখুন",
-    "Page": "পাতা",
-    "of {0} page(s)": "মোট {0}টি পাতার মধ্যে",
-    "🔗 Open the full PDF in a new tab": "🔗 পুরো PDF নতুন ট্যাবে খুলুন",
-    "Preview not available for this PDF (it may be password-protected or damaged). Please download it.": "এই PDF-এর প্রিভিউ দেখানো যাচ্ছে না (পাসওয়ার্ড দেওয়া বা নষ্ট হতে পারে)। অনুগ্রহ করে ডাউনলোড করুন।",
-    "Preview not available for this image.": "এই ছবির প্রিভিউ দেখানো যাচ্ছে না।",
-    "Showing the text only (pictures and formatting are not shown).": "শুধু লেখা দেখানো হচ্ছে (ছবি ও বিন্যাস দেখানো হয় না)।",
-    "Direct preview is not available for this file type.": "এই ধরনের ফাইলের সরাসরি প্রিভিউ পাওয়া যায় না।",
-    "Slide": "স্লাইড",
-    "##### 📸 Save pages as pictures (screenshots)": "##### 📸 পাতাগুলো ছবি (স্ক্রিনশট) হিসেবে সংরক্ষণ করুন",
-    "Pages to capture (examples: 3 · 2-5 · 1,4,7)": "যে পাতাগুলো নিতে চান (যেমন: 3 · 2-5 · 1,4,7)",
-    "Picture quality": "ছবির মান",
-    "Standard": "সাধারণ",
-    "High (sharper, larger file)": "উচ্চ (আরও স্পষ্ট, ফাইল বড়)",
-    "📸 Create screenshot": "📸 স্ক্রিনশট তৈরি করুন",
-    "Please enter valid page numbers between 1 and {0}.": "1 থেকে {0}-এর মধ্যে সঠিক পাতার নম্বর লিখুন।",
-    "You can capture at most {0} pages at a time.": "একসঙ্গে সর্বোচ্চ {0}টি পাতা নেওয়া যায়।",
-    "Creating the picture(s)…": "ছবি তৈরি হচ্ছে…",
-    "Ready: {0} page(s) captured.": "প্রস্তুত: {0}টি পাতা নেওয়া হয়েছে।",
-    "⬇️ Download picture (PNG)": "⬇️ ছবি ডাউনলোড করুন (PNG)",
-    "⬇️ Download pictures (ZIP)": "⬇️ ছবিগুলো ডাউনলোড করুন (ZIP)",
-    "Screenshot could not be created for this file.": "এই ফাইলের স্ক্রিনশট তৈরি করা যায়নি।",
-    "🔤 Bengali writing helper — type in English letters, get Bengali": "🔤 বাংলা লেখার সহায়ক — ইংরেজি অক্ষরে লিখুন, বাংলা পান",
-    "Added. Check the field in the form below.": "যোগ হয়েছে। নিচের ফর্মের ঘরটি দেখে নিন।",
-    "⌨️ Phonetic typing": "⌨️ ধ্বনিভিত্তিক টাইপিং",
-    "🌐 Translate English → Bengali": "🌐 ইংরেজি → বাংলা অনুবাদ",
-    "Type the Bengali words in English letters. Put English words or formulas in {curly braces} to keep them unchanged.": "বাংলা শব্দগুলো ইংরেজি অক্ষরে লিখুন। ইংরেজি শব্দ বা সূত্র যেমন আছে তেমন রাখতে {curly braces}-এর ভিতরে লিখুন।",
-    "Type here (English letters)": "এখানে লিখুন (ইংরেজি অক্ষরে)",
-    "Write numbers in Bengali digits (০১২৩…)": "সংখ্যা বাংলা অঙ্কে লিখুন (০১২৩…)",
-    "Turn a full stop into । ": "ফুলস্টপকে ‘।’ করুন ",
-    "**Bengali result** (press the copy icon, or use the button below):": "**বাংলা ফল** (কপি আইকনে চাপুন, অথবা নিচের বোতাম ব্যবহার করুন):",
-    "📋 Typing guide": "📋 টাইপিং নির্দেশিকা",
-    "Machine translation by Google Translate. The English text is sent over the internet. Always read and correct the result before using it.": "Google Translate-এর যান্ত্রিক অনুবাদ। ইংরেজি লেখাটি ইন্টারনেটে পাঠানো হয়। ব্যবহারের আগে ফলাফল পড়ে ঠিক করে নিন।",
-    "English text": "ইংরেজি লেখা",
-    "🌐 Translate": "🌐 অনুবাদ করুন",
-    "Please type some English text first.": "আগে কিছু ইংরেজি লেখা লিখুন।",
-    "The translation service could not be reached. Please use phonetic typing instead.": "অনুবাদ পরিষেবায় পৌঁছানো যায়নি। অনুগ্রহ করে ধ্বনিভিত্তিক টাইপিং ব্যবহার করুন।",
-    "Put the Bengali text into": "বাংলা লেখাটি যে ঘরে বসাবেন",
-    "➕ Add to this field": "➕ এই ঘরে যোগ করুন",
-    "Question prompt": "প্রশ্ন",
-    "💡 To write in Bengali, use the 🔤 Bengali writing helper above, copy the result and paste it here.": "💡 বাংলায় লিখতে ওপরের 🔤 বাংলা লেখার সহায়ক ব্যবহার করুন, ফলাফল কপি করে এখানে পেস্ট করুন।",
     "Choose your language — English or বাংলা — at the top of this panel.": "এই প্যানেলের উপরে ভাষা বেছে নিন — English বা বাংলা।",
     "On **Home**, select your department and press **Enter Student Portal**.": "**হোম** পাতায় আপনার বিভাগ বেছে নিয়ে **শিক্ষার্থী পোর্টালে প্রবেশ করুন** চাপুন।",
     "Sign in with the roll number and PIN given by your teacher. If no class list exists yet, just type your name and roll number.": "শিক্ষকের দেওয়া রোল নম্বর ও পিন দিয়ে লগইন করুন। ক্লাসের তালিকা না থাকলে শুধু নিজের নাম ও রোল নম্বর লিখুন।",
@@ -614,6 +255,7 @@ BN = {
     "A submission already exists for this roll number in this test. Please contact your faculty if this is a mistake.": "এই পরীক্ষায় এই রোল নম্বরে আগেই একটি জমা আছে। ভুল হয়ে থাকলে শিক্ষকের সঙ্গে যোগাযোগ করুন।",
     "⏰ Time was up, so your answers were submitted automatically.": "⏰ সময় শেষ হয়ে যাওয়ায় আপনার উত্তর স্বয়ংক্রিয়ভাবে জমা হয়েছে।",
     "⚠️ This submission arrived after the deadline and has been marked as late.": "⚠️ এই জমা শেষ সময়ের পরে এসেছে, তাই এটি দেরিতে জমা হিসেবে চিহ্নিত হয়েছে।",
+    "🔍 Preview Material": "🔍 সামগ্রী প্রিভিউ দেখুন",
     "Your result will appear under **My Report Card** after your teacher finishes the evaluation.": "শিক্ষক মূল্যায়ন শেষ করলে আপনার ফলাফল **আমার রিপোর্ট কার্ড** পাতায় দেখা যাবে।",
     "Assessment: {0}": "মূল্যায়ন: {0}",
     "You have not submitted any test yet.": "আপনি এখনও কোনো পরীক্ষা জমা দেননি।",
@@ -621,7 +263,7 @@ BN = {
     "Best score": "সর্বোচ্চ ফল",
     "Choose a report card": "একটি রিপোর্ট কার্ড বেছে নিন",
     "{0} question(s)": "{0}টি প্রশ্ন",
-    "Total marks: {0:.1f}": "মোট নম্বর: {0:.1f}",
+    "Total marks: {0:g}": "মোট নম্বর: {0:g}",
     "**Your progress across tests (%)**": "**বিভিন্ন পরীক্ষায় আপনার অগ্রগতি (%)**",
     "Time limit: {0} min": "সময়সীমা: {0} মিনিট",
     "✅ You have already submitted this test.": "✅ আপনি এই পরীক্ষা ইতিমধ্যে জমা দিয়েছেন।",
@@ -781,13 +423,44 @@ BN = {
     "Title cannot be empty.": "শিরোনাম ফাঁকা রাখা যাবে না।",
     "Updated.": "হালনাগাদ হয়েছে।",
     "Deleted.": "মুছে ফেলা হয়েছে।",
+    "Page": "পাতা",
+    "of {0} page(s)": "মোট {0}টি পাতা",
+    "Slide": "স্লাইড",
+    "🔗 Open the full PDF in a new tab": "🔗 পুরো PDF নতুন ট্যাবে খুলুন",
+    "Preview not available for this PDF (it may be password-protected or damaged). Please download it.": "এই PDF-এর প্রিভিউ দেখানো যাচ্ছে না (এতে পাসওয়ার্ড থাকতে পারে বা ফাইলটি নষ্ট)। অনুগ্রহ করে ডাউনলোড করুন।",
+    "Preview not available for this image.": "এই ছবির প্রিভিউ দেখানো যাচ্ছে না।",
+    "Showing the text only (pictures and formatting are not shown).": "শুধু লেখা দেখানো হচ্ছে (ছবি ও ফরম্যাটিং দেখানো হয় না)।",
+    "Direct preview is not available for this file type.": "এই ধরনের ফাইলের সরাসরি প্রিভিউ পাওয়া যায় না।",
+    "🔤 Bengali writing helper — type in English letters, get Bengali": "🔤 বাংলা লেখার সহায়ক — ইংরেজি অক্ষরে টাইপ করুন, বাংলা পান",
+    "Added. Check the field in the form below.": "যোগ হয়েছে। নিচের ফর্মের ঘরটি দেখুন।",
+    "⌨️ Phonetic typing": "⌨️ ফোনেটিক টাইপিং",
+    "🌐 Translate English → Bengali": "🌐 ইংরেজি → বাংলা অনুবাদ",
+    "Type the Bengali words in English letters. Put English words or formulas in {curly braces} to keep them unchanged.": "বাংলা শব্দ ইংরেজি অক্ষরে টাইপ করুন। ইংরেজি শব্দ বা সূত্র অপরিবর্তিত রাখতে সেগুলো {curly braces}-এর মধ্যে লিখুন।",
+    "Type here (English letters)": "এখানে টাইপ করুন (ইংরেজি অক্ষরে)",
+    "Write numbers in Bengali digits (০১২৩…)": "সংখ্যা বাংলা অঙ্কে লিখুন (০১২৩…)",
+    "Turn a full stop into । ": "দাঁড়ি (.) কে । করুন",
+    "**Bengali result** (press the copy icon, or use the button below):": "**বাংলা ফলাফল** (কপি আইকন চাপুন, অথবা নিচের বোতাম ব্যবহার করুন):",
+    "Put the Bengali text into": "বাংলা লেখাটি যে ঘরে বসবে",
+    "➕ Add to this field": "➕ এই ঘরে যোগ করুন",
+    "📋 Typing guide": "📋 টাইপিং নির্দেশিকা",
+    "Machine translation by Google Translate. The English text is sent over the internet. Always read and correct the result before using it.": "Google Translate-এর যান্ত্রিক অনুবাদ। ইংরেজি লেখাটি ইন্টারনেটের মাধ্যমে পাঠানো হয়। ব্যবহারের আগে ফলাফল পড়ে সংশোধন করে নিন।",
+    "English text": "ইংরেজি লেখা",
+    "🌐 Translate": "🌐 অনুবাদ করুন",
+    "Please type some English text first.": "আগে কিছু ইংরেজি লেখা টাইপ করুন।",
+    "The translation service could not be reached. Please use phonetic typing instead.": "অনুবাদ সেবার সঙ্গে যোগাযোগ করা যায়নি। অনুগ্রহ করে ফোনেটিক টাইপিং ব্যবহার করুন।",
+    "Fetching Bengali suggestions…": "বাংলা শব্দের পরামর্শ আনা হচ্ছে…",
+    "Google suggestions could not be reached - showing our own conversion and the typed word only.": "Google-এর পরামর্শ পাওয়া যায়নি - শুধু আমাদের নিজস্ব রূপান্তর ও টাইপ করা শব্দ দেখানো হচ্ছে।",
+    "Only the first {0} words get a chooser; the rest use our own conversion.": "প্রথম {0}টি শব্দের জন্য তালিকা দেখানো হচ্ছে; বাকিগুলো আমাদের নিজস্ব রূপান্তর ব্যবহার করবে।",
+    "**Choose the Bengali word for each typed word** (the first option is selected by default):": "**প্রতিটি টাইপ করা শব্দের জন্য সঠিক বাংলা শব্দ বেছে নিন** (প্রথম বিকল্পটি আগে থেকেই নির্বাচিত):",
+    "🧹 Forget remembered choices": "🧹 মনে রাখা পছন্দ মুছুন",
+    "Suggest Bengali words from Google (the typed words are sent to Google over the internet)": "Google থেকে বাংলা শব্দের পরামর্শ নিন (টাইপ করা শব্দ ইন্টারনেটের মাধ্যমে Google-এ পাঠানো হয়)",
     "🖨️ Printable report card — English + বাংলা (HTML)": "🖨️ ছাপার উপযোগী রিপোর্ট কার্ড — English + বাংলা (HTML)",
     "Use the HTML version if the name or remarks are in Bengali: open it, then Print → Save as PDF.": "নাম বা মন্তব্য বাংলায় থাকলে HTML সংস্করণটি ব্যবহার করুন: খুলে Print → Save as PDF করুন।",
     "**Faculty accounts in {0}:** {1}": "**{0} বিভাগের শিক্ষক অ্যাকাউন্ট:** {1}",
     "none yet": "এখনও নেই",
     "Preview not available for this file (it will still be submitted).": "এই ফাইলের প্রিভিউ দেখানো যাচ্ছে না (তবু এটি জমা হবে)।",
     "Preview not available — use the download button.": "প্রিভিউ দেখানো যাচ্ছে না — ডাউনলোড বোতাম ব্যবহার করুন।",
-    "Q{0} · {1:.1f} marks · {2}": "প্রশ্ন {0} · {1:.1f} নম্বর · {2}",
+    "Q{0} · {1:g} marks · {2}": "প্রশ্ন {0} · {1:g} নম্বর · {2}",
     "MCQ": "বহুনির্বাচনী", "SHORT": "সংক্ষিপ্ত", "LONG": "দীর্ঘ", "CODE": "কোড",
     "Jhorehat, Andul-Mouri, Howrah, West Bengal - 711302": "ঝোড়হাট, আন্দুল-মৌড়ি, হাওড়া, পশ্চিমবঙ্গ - ৭১১৩০২",
     "⚙️ My Account": "⚙️ আমার অ্যাকাউন্ট",
@@ -942,9 +615,9 @@ BN = {
     "Student choice: **{0}** — Correct ✅": "শিক্ষার্থীর পছন্দ: **{0}** — সঠিক ✅",
     "Student choice: **{0}** — Incorrect ❌ · Key: **{1}**": "শিক্ষার্থীর পছন্দ: **{0}** — ভুল ❌ · সঠিক উত্তর: **{1}**",
     "Install reportlab to generate PDFs: pip install reportlab": "PDF তৈরির জন্য reportlab ইনস্টল করুন: pip install reportlab",
-    "Auto-awarded: {0:.1f} / {1:.1f}": "স্বয়ংক্রিয় নম্বর: {0:.1f} / {1:.1f}",
-    "**Awarded:** {0:.1f} / {1:.1f}  \n**Remark:** {2}": "**প্রাপ্ত নম্বর:** {0:.1f} / {1:.1f}  \n**মন্তব্য:** {2}",
-    "Marks (max {0:.1f})": "নম্বর (সর্বোচ্চ {0:.1f})",
+    "Auto-awarded: {0:g} / {1:g}": "স্বয়ংক্রিয় নম্বর: {0:g} / {1:g}",
+    "**Awarded:** {0:g} / {1:g}  \n**Remark:** {2}": "**প্রাপ্ত নম্বর:** {0:g} / {1:g}  \n**মন্তব্য:** {2}",
+    "Marks (max {0:g})": "নম্বর (সর্বোচ্চ {0:g})",
     "Faculty remark": "শিক্ষকের মন্তব্য",
     "e.g. Correct logic, missing edge-case handling": "যেমন: যুক্তি সঠিক, প্রান্তিক ক্ষেত্র বিবেচনা করা হয়নি",
     "🎓 Departmental Repository, Assessment & Grading Portal": "🎓 বিভাগীয় ভান্ডার, মূল্যায়ন ও গ্রেডিং পোর্টাল",
@@ -964,7 +637,7 @@ BN = {
     "Password": "পাসওয়ার্ড",
     "🔓 Sign In": "🔓 লগইন",
     "#### Q{0}. {1}": "#### প্রশ্ন {0}। {1}",
-    "{0:.1f} mark(s) · {1}{2}": "{0:.1f} নম্বর · {1}{2}",
+    "{0:g} mark(s) · {1}{2}": "{0:g} নম্বর · {1}{2}",
     "📝 Take Assessment": "📝 মূল্যায়নে অংশ নিন",
     "Department of {0} — answer, review, modify, then submit": "{0} বিভাগ — উত্তর দিন, দেখে নিন, প্রয়োজনে বদলান, তারপর জমা দিন",
     "Student Name": "শিক্ষার্থীর নাম",
@@ -1086,6 +759,116 @@ BN = {
     "🔑 Please set a new password to continue.": "🔑 চালিয়ে যেতে একটি নতুন পাসওয়ার্ড দিন।",
     "✅ Password updated. Use the NEW password the next time you sign in.": "✅ পাসওয়ার্ড বদলানো হয়েছে। পরেরবার লগইনে নতুন পাসওয়ার্ড ব্যবহার করুন।",
     "Finalised, but PDF support (reportlab) is not installed — run: pip install reportlab": "চূড়ান্ত হয়েছে, কিন্তু PDF সুবিধা (reportlab) ইনস্টল করা নেই — চালান: pip install reportlab",
+    # ---- Departmental Library ----
+    "📖 Department Library": "📖 বিভাগীয় গ্রন্থাগার",
+    "Department Library": "বিভাগীয় গ্রন্থাগার",
+    "Catalogue, issue & return, fines and library reports for this department": "এই বিভাগের ক্যাটালগ, ইস্যু ও রিটার্ন, জরিমানা এবং গ্রন্থাগার রিপোর্ট",
+    "📚 Catalogue": "📚 ক্যাটালগ",
+    "➕ Add / Accession": "➕ যোগ / অ্যাকসেশন",
+    "🔄 Issue & Return": "🔄 ইস্যু ও রিটার্ন",
+    "💰 Fines": "💰 জরিমানা",
+    "📊 Library Reports": "📊 গ্রন্থাগার রিপোর্ট",
+    "⚙️ Library Settings": "⚙️ গ্রন্থাগার সেটিংস",
+    "My Loans": "আমার ধার",
+    "Search catalogue": "ক্যাটালগ খুঁজুন",
+    "Title / Author / Accession / ISBN": "শিরোনাম / লেখক / অ্যাকসেশন / ISBN",
+    "All categories": "সব বিভাগ",
+    "Available only": "শুধু উপলব্ধ",
+    "No books in the catalogue yet.": "ক্যাটালগে এখনও কোনো বই নেই।",
+    "Accession No.": "অ্যাকসেশন নং",
+    "Title": "শিরোনাম",
+    "Author": "লেখক",
+    "Publisher": "প্রকাশক",
+    "Year": "বছর",
+    "ISBN": "আইএসবিএন",
+    "Category": "বিভাগ",
+    "Copies": "কপি",
+    "Available": "উপলব্ধ",
+    "Location": "অবস্থান",
+    "Status": "স্থিতি",
+    "available": "উপলব্ধ",
+    "issued": "ইস্যু করা",
+    "withdrawn": "প্রত্যাহার",
+    "lost": "হারানো",
+    "returned": "ফেরত",
+    "overdue": "মেয়াদোত্তীর্ণ",
+    "Add book to catalogue": "ক্যাটালগে বই যোগ করুন",
+    "Accession number (leave blank to auto-generate)": "অ্যাকসেশন নম্বর (স্বয়ংক্রিয় তৈরির জন্য খালি রাখুন)",
+    "Number of copies": "কপির সংখ্যা",
+    "Shelf / Location": "শেল্ফ / অবস্থান",
+    "Book added successfully.": "বই সফলভাবে যোগ হয়েছে।",
+    "Accession number already exists.": "অ্যাকসেশন নম্বর ইতিমধ্যে আছে।",
+    "Import books from CSV": "CSV থেকে বই আমদানি",
+    "CSV columns: accession_no (optional), title, author, publisher, year, isbn, category, copies, location": "CSV কলাম: accession_no (ঐচ্ছিক), title, author, publisher, year, isbn, category, copies, location",
+    "Books imported: {0} added, {1} skipped (duplicates or invalid).": "বই আমদানি: {0} যোগ, {1} বাদ (ডুপ্লিকেট বা অবৈধ)।",
+    "Issue a book": "বই ইস্যু করুন",
+    "Select book (available only)": "বই বেছে নিন (শুধু উপলব্ধ)",
+    "Member type": "সদস্যের ধরন",
+    "Student (from roster)": "শিক্ষার্থী (তালিকা থেকে)",
+    "Faculty / Staff": "শিক্ষক / কর্মী",
+    "Other member": "অন্য সদস্য",
+    "Roll number": "রোল নম্বর",
+    "Member name": "সদস্যের নাম",
+    "Member ID / Username": "সদস্য আইডি / ইউজারনেম",
+    "Due date": "ফেরতের তারিখ",
+    "Issue book": "বই ইস্যু করুন",
+    "Book issued successfully. Due: {0}": "বই সফলভাবে ইস্যু হয়েছে। ফেরতের তারিখ: {0}",
+    "No available copies of this book.": "এই বইয়ের কোনো কপি উপলব্ধ নেই।",
+    "Member already has the maximum number of books on loan.": "সদস্যের ইতিমধ্যে সর্বোচ্চ সংখ্যক বই ধারে আছে।",
+    "Active loans": "সক্রিয় ধার",
+    "No active loans.": "কোনো সক্রিয় ধার নেই।",
+    "Return": "ফেরত নিন",
+    "Renew": "নবায়ন",
+    "Mark lost": "হারানো চিহ্নিত করুন",
+    "Returned. Fine due: {0} {1}": "ফেরত নেওয়া হয়েছে। জরিমানা: {0} {1}",
+    "Returned with no fine.": "জরিমানা ছাড়াই ফেরত নেওয়া হয়েছে।",
+    "Renewed. New due date: {0}": "নবায়ন হয়েছে। নতুন ফেরতের তারিখ: {0}",
+    "Renewal limit reached.": "নবায়নের সীমা শেষ।",
+    "Book marked as lost. Full replacement fine may apply.": "বই হারানো হিসেবে চিহ্নিত। সম্পূর্ণ প্রতিস্থাপন জরিমানা প্রযোজ্য হতে পারে।",
+    "Overdue loans": "মেয়াদোত্তীর্ণ ধার",
+    "Days overdue": "মেয়াদোত্তীর্ণ দিন",
+    "Fine amount": "জরিমানার পরিমাণ",
+    "Record fine payment": "জরিমানা পরিশোধ নথিভুক্ত করুন",
+    "Amount paid": "পরিশোধিত অর্থ",
+    "Payment recorded.": "পরিশোধ নথিভুক্ত হয়েছে।",
+    "Outstanding fines": "বকেয়া জরিমানা",
+    "No outstanding fines.": "কোনো বকেয়া জরিমানা নেই।",
+    "Loan period (days)": "ধারের মেয়াদ (দিন)",
+    "Max books per member": "প্রতি সদস্যে সর্বোচ্চ বই",
+    "Fine per day (₹)": "প্রতিদিন জরিমানা (₹)",
+    "Renewal limit": "নবায়ন সীমা",
+    "Accession number prefix": "অ্যাকসেশন নম্বর প্রিফিক্স",
+    "Settings saved.": "সেটিংস সংরক্ষিত।",
+    "Total books": "মোট বই",
+    "Titles": "শিরোনাম",
+    "Copies on loan": "ধারে থাকা কপি",
+    "Overdue count": "মেয়াদোত্তীর্ণ সংখ্যা",
+    "Fines collected": "আদায়কৃত জরিমানা",
+    "Fines outstanding": "বকেয়া জরিমানা",
+    "Most issued titles": "সবচেয়ে বেশি ইস্যু হওয়া শিরোনাম",
+    "Recent issues": "সাম্প্রতিক ইস্যু",
+    "Download circulation log (CSV)": "সার্কুলেশন লগ ডাউনলোড (CSV)",
+    "Download catalogue (CSV)": "ক্যাটালগ ডাউনলোড (CSV)",
+    "Edit book": "বই সম্পাদনা",
+    "Withdraw book": "বই প্রত্যাহার",
+    "Book updated.": "বই আপডেট হয়েছে।",
+    "Book withdrawn from circulation.": "বই সার্কুলেশন থেকে প্রত্যাহার করা হয়েছে।",
+    "You have no books on loan.": "আপনার কোনো বই ধারে নেই।",
+    "Browse the departmental catalogue. Faculty manage issue, return and fines.": "বিভাগীয় ক্যাটালগ দেখুন। শিক্ষক ইস্যু, রিটার্ন ও জরিমানা পরিচালনা করেন।",
+    "Only faculty of this department can manage the library (issue, return, fines, settings).": "শুধু এই বিভাগের শিক্ষকরাই গ্রন্থাগার পরিচালনা করতে পারেন (ইস্যু, রিটার্ন, জরিমানা, সেটিংস)।",
+    "Issued to": "ইস্যু করা হয়েছে",
+    "Issued on": "ইস্যুর তারিখ",
+    "Due on": "ফেরতের তারিখ",
+    "Returned on": "ফেরতের তারিখ",
+    "Notes": "মন্তব্য",
+    "Show withdrawn": "প্রত্যাহার করা দেখান",
+    "Student loans (sign in with roll + PIN to see yours)": "শিক্ষার্থীর ধার (নিজের ধার দেখতে রোল + পিন দিয়ে লগইন করুন)",
+    "How does the departmental library work?": "বিভাগীয় গ্রন্থাগার কীভাবে কাজ করে?",
+    "Faculty add books (accession), issue them to students or staff, record returns and collect fines. Students can browse the catalogue and see their own loans after signing in with roll number and PIN.": "শিক্ষক বই যোগ করেন (অ্যাকসেশন), শিক্ষার্থী বা কর্মীকে ইস্যু করেন, ফেরত নেন এবং জরিমানা আদায় করেন। শিক্ষার্থীরা ক্যাটালগ দেখতে পারে এবং রোল নম্বর ও পিন দিয়ে লগইন করে নিজের ধার দেখতে পারে।",
+    "Where are library records stored?": "গ্রন্থাগারের রেকর্ড কোথায় থাকে?",
+    "In the same Supabase project as the rest of the portal, under each department. Backups include library data.": "পোর্টালের বাকি অংশের মতোই একই Supabase প্রকল্পে, প্রতিটি বিভাগের অধীনে। ব্যাকআপে গ্রন্থাগারের তথ্যও থাকে।",
+    "Can students issue books themselves?": "শিক্ষার্থীরা কি নিজেরাই বই ইস্যু করতে পারে?",
+    "No. Only department faculty can issue, renew, return or mark books lost. Students browse and view their loans.": "না। শুধু বিভাগের শিক্ষকরাই ইস্যু, নবায়ন, ফেরত বা হারানো চিহ্নিত করতে পারেন। শিক্ষার্থীরা ক্যাটালগ ও নিজের ধার দেখতে পারে।",
 }
 
 BN_PATTERNS = [
@@ -1121,7 +904,6 @@ DEPT_BN = {
     "Food & Nutrition": "খাদ্য ও পুষ্টিবিজ্ঞান",
     "Commerce": "বাণিজ্য",
     "Library Science": "গ্রন্থাগার বিজ্ঞান",
-    "CVAC": "CVAC", "IDC": "IDC", "AECC": "AECC",
 }
 
 
@@ -1184,7 +966,6 @@ def normalize_question(q):
     q["identifier"] = str(q.get("identifier") or "")
     q["max_marks"] = float(q.get("max_marks") or DEFAULT_MARKS.get(q["type"], 1.0))
     q.setdefault("options", [])
-    q["image"] = q.get("image") or ""
     q.setdefault("answer", "")
     return q
 
@@ -1380,9 +1161,6 @@ class LocalBackend:
         if p.exists():
             p.unlink()
 
-    def signed_url(self, key, seconds=600):
-        return None                                     # local disk: no direct links
-
     # audit log
     def log(self, line):
         p = self.root / "auth" / "audit.log"
@@ -1477,13 +1255,20 @@ class SupabaseBackend:
     def delete_file(self, key):
         self._req("DELETE", self._obj(key), ok=(400, 404))
 
-    def signed_url(self, key, seconds=600):
-        """Temporary direct link to a private file (opens in the browser's own viewer)."""
-        r = self._req("POST", f"/storage/v1/object/sign/{self.BUCKET}/{quote(key, safe='/')}", json={"expiresIn": seconds}, ok=(400, 404))
+    def signed_url(self, key, expires=3600):
+        """Temporary link to a private file (None if Supabase cannot create one)."""
+        r = self._req("POST", f"/storage/v1/object/sign/{self.BUCKET}/{quote(key, safe='/')}", ok=(400, 404),
+                      json={"expiresIn": int(expires)})
         if r.status_code != 200:
             return None
-        path = r.json().get("signedURL") or r.json().get("signedUrl") or ""
-        return f"{self.url}/storage/v1{path}" if path.startswith("/") else (path or None)
+        path = r.json().get("signedURL") or r.json().get("signedUrl")
+        if not path:
+            return None
+        if path.startswith("http"):
+            return path
+        if not path.startswith("/storage/v1"):
+            path = "/storage/v1" + (path if path.startswith("/") else "/" + path)
+        return self.url + path
 
     # ---- audit log (one tiny row per event, ordered by key)
     def log(self, line):
@@ -1660,16 +1445,6 @@ class DeptStore:
     def load_report(self, sub_id):
         return self.b.get_file(f"{self._fprefix}reports/{sub_id}.pdf")
 
-    # ---------------- question pictures (formulas / diagrams kept exactly as drawn) ----------------
-    def save_qimage(self, png_bytes):
-        rel = f"qimages/Q_{secrets.token_hex(6)}.png"
-        self.b.put_file(self._fprefix + rel, png_bytes, "image/png")
-        return rel
-
-    def read_qimage(self, rel):
-        ok = bool(rel) and rel.startswith("qimages/") and ".." not in rel and "\\" not in rel
-        return self.b.get_file(self._fprefix + rel) if ok else None
-
     # ---------------- study materials: documents + files, one folder tree per department ----------------
     def materials(self):
         items = [d for _, d in self.b.docs(self._mprefix)]
@@ -1709,22 +1484,23 @@ class DeptStore:
                 self.b.delete_file(self._fprefix + m["path"])
             self.b.delete(self._mprefix + mid)
 
-    def material_link(self, mid):
-        """Temporary direct link to the file (Supabase only), or None."""
-        m = self.get_material(mid)
-        if not m or not m.get("path", "").startswith("materials/") or ".." in m["path"]:
-            return None
-        try:
-            return self.b.signed_url(self._fprefix + m["path"], 600)
-        except StorageError:
-            return None
-
     def read_material(self, mid):
         """File bytes of a material (None if missing or the stored path is unsafe)."""
         m = self.get_material(mid)
         if not m or not m.get("path", "").startswith("materials/") or ".." in m["path"]:
             return None
         return self.b.get_file(self._fprefix + m["path"])
+
+    def material_link(self, mid, expires=3600):
+        """Temporary link that opens the stored file in a new browser tab (None on local disk or on any problem)."""
+        m = self.get_material(mid)
+        if not m or not m.get("path", "").startswith("materials/") or ".." in m["path"]:
+            return None
+        make = getattr(self.b, "signed_url", None)
+        try:
+            return make(self._fprefix + m["path"], expires) if make else None
+        except Exception:
+            return None
 
 
     # ---------------- tests (named assessments with a window, timer and question selection) ----------------
@@ -1799,6 +1575,246 @@ class DeptStore:
 
     def clear_roster(self):
         self.b.delete(self._rkey)
+
+
+    # ---------------- departmental library ----------------
+    def _lib_key(self, name):
+        return f"departments/{self.slug}/library/{name}"
+
+    def library_settings(self):
+        s = dict(DEFAULT_LIBRARY_SETTINGS)
+        stored = self.b.get(self._lib_key("settings"), {}) or {}
+        s.update(stored)
+        if not s.get("accession_prefix"):
+            s["accession_prefix"] = self.slug.upper()[:6] + "-"
+        return s
+
+    def save_library_settings(self, settings):
+        self.b.put(self._lib_key("settings"), settings)
+
+    def library_catalogue(self):
+        return self.b.get(self._lib_key("catalogue"), []) or []
+
+    def save_library_catalogue(self, books):
+        self.b.put(self._lib_key("catalogue"), books)
+
+    def library_issues(self):
+        return self.b.get(self._lib_key("issues"), []) or []
+
+    def save_library_issues(self, issues):
+        self.b.put(self._lib_key("issues"), issues)
+
+    def next_accession_no(self):
+        settings = self.library_settings()
+        prefix = settings.get("accession_prefix") or (self.slug.upper()[:6] + "-")
+        books = self.library_catalogue()
+        nums = []
+        for b in books:
+            acc = str(b.get("accession_no") or "")
+            if acc.upper().startswith(prefix.upper()):
+                tail = acc[len(prefix):]
+                if tail.isdigit():
+                    nums.append(int(tail))
+        n = (max(nums) + 1) if nums else 1
+        return f"{prefix}{n:04d}"
+
+    def add_book(self, book, user_name=""):
+        with _LOCK:
+            books = self.library_catalogue()
+            acc = (book.get("accession_no") or "").strip()
+            if not acc:
+                acc = self.next_accession_no()
+            if any(str(b.get("accession_no", "")).upper() == acc.upper() for b in books):
+                return None, "Accession number already exists."
+            copies = max(1, int(book.get("copies_total") or 1))
+            rec = {
+                "id": max([b.get("id", 0) for b in books], default=0) + 1,
+                "accession_no": acc,
+                "title": (book.get("title") or "").strip(),
+                "author": (book.get("author") or "").strip(),
+                "publisher": (book.get("publisher") or "").strip(),
+                "year": str(book.get("year") or "").strip(),
+                "isbn": (book.get("isbn") or "").strip(),
+                "category": book.get("category") or "General",
+                "copies_total": copies,
+                "copies_available": copies,
+                "location": (book.get("location") or "").strip(),
+                "status": "available",
+                "added_at": now_str(),
+                "added_by": user_name or "",
+            }
+            if not rec["title"]:
+                return None, "Title is required."
+            books.append(rec)
+            self.save_library_catalogue(books)
+            return rec, None
+
+    def update_book(self, book_id, updates):
+        with _LOCK:
+            books = self.library_catalogue()
+            for i, b in enumerate(books):
+                if b.get("id") == book_id:
+                    old_total = int(b.get("copies_total") or 1)
+                    old_avail = int(b.get("copies_available") or 0)
+                    on_loan = old_total - old_avail
+                    new_total = int(updates.get("copies_total", old_total) or old_total)
+                    new_total = max(on_loan, new_total)
+                    b = dict(b)
+                    for k in ("title", "author", "publisher", "year", "isbn", "category", "location", "status"):
+                        if k in updates:
+                            b[k] = updates[k]
+                    b["copies_total"] = new_total
+                    b["copies_available"] = new_total - on_loan
+                    books[i] = b
+                    self.save_library_catalogue(books)
+                    return b
+            return None
+
+    def withdraw_book(self, book_id):
+        return self.update_book(book_id, {"status": "withdrawn"})
+
+    def issue_book(self, book_id, member_type, member_id, member_name, issued_by="", notes="", due_days=None):
+        with _LOCK:
+            settings = self.library_settings()
+            books = self.library_catalogue()
+            issues = self.library_issues()
+            book = next((b for b in books if b.get("id") == book_id), None)
+            if not book:
+                return None, "Book not found."
+            if book.get("status") == "withdrawn":
+                return None, "Book is withdrawn."
+            if int(book.get("copies_available") or 0) < 1:
+                return None, "No available copies of this book."
+            mid = str(member_id).strip()
+            active = [i for i in issues if i.get("status") == "issued"
+                      and str(i.get("member_id", "")).strip().upper() == mid.upper()
+                      and i.get("member_type") == member_type]
+            if len(active) >= int(settings.get("max_books_per_member") or 3):
+                return None, "Member already has the maximum number of books on loan."
+            days = int(due_days if due_days is not None else settings.get("loan_days") or 14)
+            due = now() + timedelta(days=days)
+            issue = {
+                "id": secrets.token_hex(8),
+                "book_id": book_id,
+                "accession_no": book.get("accession_no"),
+                "title": book.get("title"),
+                "member_type": member_type,
+                "member_id": mid,
+                "member_name": (member_name or "").strip(),
+                "issued_at": now_str(),
+                "due_at": due.strftime("%Y-%m-%d %H:%M:%S"),
+                "returned_at": None,
+                "renewals": 0,
+                "fine_amount": 0.0,
+                "fine_paid": 0.0,
+                "status": "issued",
+                "issued_by": issued_by or "",
+                "notes": (notes or "").strip(),
+            }
+            for i, b in enumerate(books):
+                if b.get("id") == book_id:
+                    b = dict(b)
+                    b["copies_available"] = max(0, int(b.get("copies_available") or 0) - 1)
+                    books[i] = b
+                    break
+            issues.append(issue)
+            self.save_library_catalogue(books)
+            self.save_library_issues(issues)
+            return issue, None
+
+    def _fine_for_issue(self, issue, settings=None):
+        settings = settings or self.library_settings()
+        if issue.get("status") != "issued":
+            return float(issue.get("fine_amount") or 0)
+        due = parse_dt(issue.get("due_at"))
+        if not due:
+            return 0.0
+        days = max(0, (now().date() - due.date()).days)
+        return round(days * float(settings.get("fine_per_day") or 0), 2)
+
+    def return_book(self, issue_id, mark_lost=False):
+        with _LOCK:
+            settings = self.library_settings()
+            books = self.library_catalogue()
+            issues = self.library_issues()
+            issue = next((i for i in issues if i.get("id") == issue_id), None)
+            if not issue or issue.get("status") != "issued":
+                return None, "Issue record not found or already closed."
+            issue = dict(issue)
+            fine = self._fine_for_issue(issue, settings)
+            if mark_lost:
+                issue["status"] = "lost"
+                issue["returned_at"] = now_str()
+                issue["fine_amount"] = max(fine, float(settings.get("fine_per_day") or 0) * 30)
+            else:
+                issue["status"] = "returned"
+                issue["returned_at"] = now_str()
+                issue["fine_amount"] = fine
+                for i, b in enumerate(books):
+                    if b.get("id") == issue.get("book_id"):
+                        b = dict(b)
+                        b["copies_available"] = min(
+                            int(b.get("copies_total") or 1),
+                            int(b.get("copies_available") or 0) + 1,
+                        )
+                        books[i] = b
+                        break
+            for i, x in enumerate(issues):
+                if x.get("id") == issue_id:
+                    issues[i] = issue
+                    break
+            self.save_library_catalogue(books)
+            self.save_library_issues(issues)
+            return issue, None
+
+    def renew_book(self, issue_id):
+        with _LOCK:
+            settings = self.library_settings()
+            issues = self.library_issues()
+            issue = next((i for i in issues if i.get("id") == issue_id), None)
+            if not issue or issue.get("status") != "issued":
+                return None, "Issue record not found or already closed."
+            if int(issue.get("renewals") or 0) >= int(settings.get("renewal_limit") or 0):
+                return None, "Renewal limit reached."
+            issue = dict(issue)
+            due = parse_dt(issue.get("due_at")) or now()
+            base = max(due, now())
+            new_due = base + timedelta(days=int(settings.get("loan_days") or 14))
+            issue["due_at"] = new_due.strftime("%Y-%m-%d %H:%M:%S")
+            issue["renewals"] = int(issue.get("renewals") or 0) + 1
+            for i, x in enumerate(issues):
+                if x.get("id") == issue_id:
+                    issues[i] = issue
+                    break
+            self.save_library_issues(issues)
+            return issue, None
+
+    def pay_fine(self, issue_id, amount):
+        with _LOCK:
+            issues = self.library_issues()
+            issue = next((i for i in issues if i.get("id") == issue_id), None)
+            if not issue:
+                return None, "Issue record not found."
+            issue = dict(issue)
+            paid = float(issue.get("fine_paid") or 0) + max(0.0, float(amount))
+            issue["fine_paid"] = round(paid, 2)
+            if issue.get("status") == "issued":
+                issue["fine_amount"] = self._fine_for_issue(issue)
+            for i, x in enumerate(issues):
+                if x.get("id") == issue_id:
+                    issues[i] = issue
+                    break
+            self.save_library_issues(issues)
+            return issue, None
+
+    def member_active_loans(self, member_type, member_id):
+        mid = str(member_id).strip().upper()
+        return [
+            i for i in self.library_issues()
+            if i.get("status") == "issued"
+            and i.get("member_type") == member_type
+            and str(i.get("member_id", "")).strip().upper() == mid
+        ]
 
     # ---------------- attempts (start time of a timed test, so a refresh cannot restart the clock) ----------------
     def _akey(self, tid, roll):
@@ -1912,381 +1928,6 @@ def list_reviews(limit=200):
 def delete_review(key):
     if key.startswith(REVIEW_PREFIX):
         backend().delete(key)
-
-
-# ====================================================================== departmental library (accession register + lending)
-LIB_MSG = {                                    # (message templates shown to the librarian / reader; translated in the views)
-    "no_book": "Accession number {0} was not found.",
-    "not_in_library": "This book is marked as {0}, so it cannot be issued.",
-    "reference": "This is a reference book — it can be read in the library only.",
-    "already_issued": "This book is already issued to {0}.",
-    "no_member": "Member {0} was not found. Add the member first.",
-    "blocked": "This member is blocked.",
-    "limit": "{0} has reached the limit of {1} book(s).",
-    "overdue_block": "{0} has an overdue book. Return it first.",
-    "fine_block": "{0} has an unpaid fine of ₹{1:.2f}. Collect or waive it first.",
-    "hold_other": "This title is kept aside for {0} (reserved).",
-    "issued": "Issued to {0}. Due on {1}.",
-    "not_issued": "This book is not currently issued.",
-    "returned": "Returned from {0}.",
-    "renew_limit": "No more renewals allowed ({0}).",
-    "renew_overdue": "An overdue book cannot be renewed. Return it and pay the fine.",
-    "renew_hold": "This title is reserved by another reader, so it cannot be renewed.",
-    "renewed": "Renewed. New due date: {0}.",
-    "lost": "Marked as lost. Charge: ₹{0:.2f}.",
-    "hold_exists": "You already have this title issued or reserved.",
-    "hold_available": "A copy is available now — ask the librarian to issue it.",
-    "hold_placed": "Reserved. The librarian will keep a copy aside when it is returned.",
-}
-
-
-def _lib_today():
-    return now().date()
-
-
-def _lib_date(text):
-    try:
-        return datetime.strptime(str(text)[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return None
-
-
-class LibraryStore:
-    """Accession register, members, loans, reservations and book requests of ONE department."""
-
-    def __init__(self, dept):
-        self.dept = dept
-        self.slug = slugify(dept)
-        self.b = backend()
-        self.p = f"departments/{self.slug}/library/"
-        self._f = f"departments/{self.slug}/"
-
-    # ---------------- versioning (lets the catalogue be cached safely) ----------------
-    def _touch(self):
-        self.b.put(self.p + "meta", {"v": secrets.token_hex(4)})
-
-    def version(self):
-        return (self.b.get(self.p + "meta", None) or {}).get("v", "0")
-
-    # ---------------- settings ----------------
-    def settings(self):
-        s = json.loads(json.dumps(LIBRARY_DEFAULTS))
-        for k, v in (self.b.get(self.p + "settings", None) or {}).items():
-            if isinstance(v, dict) and isinstance(s.get(k), dict):
-                s[k].update(v)
-            else:
-                s[k] = v
-        return s
-
-    def save_settings(self, settings):
-        with _LOCK:
-            self.b.put(self.p + "settings", settings)
-            self._touch()
-
-    # ---------------- books (one document per accession number) ----------------
-    @staticmethod
-    def clean_acc(raw):
-        return re.sub(r"[^A-Z0-9._-]", "", str(raw).upper().replace(" ", ""))
-
-    @staticmethod
-    def clean_member(raw):
-        return norm_roll(raw)
-
-    def books(self):
-        return sorted([d for _, d in self.b.docs(self.p + "books/")], key=lambda x: natural_key(x["accession_no"]))
-
-    def get_book(self, acc):
-        return self.b.get(self.p + "books/" + self.clean_acc(acc), None)
-
-    def next_accession(self):
-        prefix = self.settings().get("accession_prefix") or self.slug[:3].upper()
-        nums = []
-        for k in self.b.keys(self.p + "books/"):
-            m = re.fullmatch(re.escape(prefix) + r"-(\d+)", k.rsplit("/", 1)[-1])
-            if m:
-                nums.append(int(m.group(1)))
-        return f"{prefix}-{max(nums, default=0) + 1:05d}"
-
-    def add_book(self, meta, acc=None):
-        """Create one accession. `acc` empty = next number. Raises ValueError for a duplicate number."""
-        with _LOCK:
-            acc = self.clean_acc(acc or "") or self.next_accession()
-            if self.get_book(acc):
-                raise ValueError(acc)
-            doc = {**meta, "accession_no": acc, "created_at": now_str()}
-            doc.setdefault("status", "In library")
-            doc.setdefault("lendable", doc.get("resource_type") != "Reference book")
-            self.b.put(self.p + "books/" + acc, doc)
-            self._touch()
-            return acc
-
-    def add_copies(self, acc, n):
-        """n more copies of an existing title, each with its own accession number. Returns the new numbers."""
-        with _LOCK:
-            src = self.get_book(acc)
-            made = []
-            for _ in range(n):
-                meta = {k: v for k, v in src.items() if k not in ("accession_no", "created_at", "ebook", "copy_no", "status")}
-                meta["copy_no"] = str(len(self.copies_of(src)) + 1)
-                made.append(self.add_book(meta))
-            return made
-
-    def update_book(self, acc, updates):
-        with _LOCK:
-            b = self.get_book(acc)
-            if b is None:
-                return None
-            b.update(updates)
-            self.b.put(self.p + "books/" + b["accession_no"], b)
-            self._touch()
-            return b
-
-    def delete_book(self, acc):
-        """Only a book that was never lent can be deleted (otherwise mark it Withdrawn to keep the history)."""
-        with _LOCK:
-            acc = self.clean_acc(acc)
-            if any(l["accession_no"] == acc for l in self.loans()):
-                return False
-            self.b.delete(self.p + "books/" + acc)
-            self.b.delete_file(f"{self._f}library/ebooks/{acc}.pdf")
-            self._touch()
-            return True
-
-    @staticmethod
-    def title_key(book):
-        raw = "|".join(str(book.get(k, "")).lower().strip() for k in ("title", "authors", "edition"))
-        return hashlib.md5(raw.encode("utf-8")).hexdigest()[:12]
-
-    def copies_of(self, book):
-        key = self.title_key(book)
-        return [x for x in self.books() if self.title_key(x) == key]
-
-    # ---------------- e-book (digital copy) ----------------
-    def save_ebook(self, acc, filename, data, allow_download):
-        acc = self.clean_acc(acc)
-        self.b.put_file(f"{self._f}library/ebooks/{acc}.pdf", data, "application/pdf")
-        self.update_book(acc, {"ebook": {"name": Path(filename).name, "size": len(data), "download": bool(allow_download)}})
-
-    def read_ebook(self, acc):
-        return self.b.get_file(f"{self._f}library/ebooks/{self.clean_acc(acc)}.pdf")
-
-    # ---------------- members ----------------
-    def members(self):
-        return sorted([d for _, d in self.b.docs(self.p + "members/")], key=lambda x: natural_key(x["id"]))
-
-    def get_member(self, mid):
-        return self.b.get(self.p + "members/" + self.clean_member(mid), None)
-
-    def save_member(self, member):
-        with _LOCK:
-            member = {**member, "id": self.clean_member(member["id"])}
-            member.setdefault("status", "active")
-            member.setdefault("joined", str(_lib_today()))
-            self.b.put(self.p + "members/" + member["id"], member)
-            self._touch()
-            return member["id"]
-
-    def import_members_from_roster(self):
-        added = 0
-        with _LOCK:
-            for key, r in DeptStore(self.dept).roster().items():
-                if not self.get_member(key):
-                    self.save_member({"id": key, "name": r["name"], "type": "student", "semester": r.get("semester", "")})
-                    added += 1
-        return added
-
-    def delete_member(self, mid):
-        with _LOCK:
-            if any(l["member_id"] == self.clean_member(mid) and not l.get("returned_on") for l in self.loans()):
-                return False
-            self.b.delete(self.p + "members/" + self.clean_member(mid))
-            self._touch()
-            return True
-
-    # ---------------- loans ----------------
-    def loans(self):
-        return sorted([d for _, d in self.b.docs(self.p + "loans/")], key=lambda x: x["id"], reverse=True)
-
-    def active_loans(self):
-        return [l for l in self.loans() if not l.get("returned_on")]
-
-    def loan_for_book(self, acc, loans=None):
-        acc = self.clean_acc(acc)
-        return next((l for l in (loans if loans is not None else self.active_loans()) if l["accession_no"] == acc), None)
-
-    def fine_for(self, loan, end=None, book=None):
-        s = self.settings()
-        end = end or _lib_today()
-        due = _lib_date(loan["due_on"])
-        late = max(0, (end - due).days - int(s["grace_days"])) if due else 0
-        fine = late * float(s["fine_per_day"])
-        price = float((book or {}).get("price") or 0)
-        if s["cap_fine_at_price"] and price > 0:
-            fine = min(fine, price)
-        return round(fine, 2)
-
-    def unpaid_fines(self, mid, loans=None):
-        mid = self.clean_member(mid)
-        return round(sum(float(l.get("fine") or 0) for l in (loans if loans is not None else self.loans())
-                         if l["member_id"] == mid and float(l.get("fine") or 0) > 0 and not l.get("fine_paid") and not l.get("fine_waived")), 2)
-
-    def issue(self, acc, member_id, by):
-        """Returns (ok, message key, args, loan)."""
-        with _LOCK:
-            s, acc, mid = self.settings(), self.clean_acc(acc), self.clean_member(member_id)
-            book, member, active = self.get_book(acc), self.get_member(mid), self.active_loans()
-            if not book:
-                return False, "no_book", (acc,), None
-            if book.get("status", "In library") != "In library":
-                return False, "not_in_library", (book["status"],), None
-            if not book.get("lendable", True):
-                return False, "reference", (), None
-            taken = self.loan_for_book(acc, active)
-            if taken:
-                return False, "already_issued", (taken["member_name"],), None
-            if not member:
-                return False, "no_member", (mid,), None
-            if member.get("status", "active") != "active":
-                return False, "blocked", (), None
-            mine = [l for l in active if l["member_id"] == mid]
-            limit = int(s["max_books"].get(member["type"], 3))
-            if len(mine) >= limit:
-                return False, "limit", (member["name"], limit), None
-            today = _lib_today()
-            if s["block_if_overdue"] and any(_lib_date(l["due_on"]) and _lib_date(l["due_on"]) < today for l in mine):
-                return False, "overdue_block", (member["name"],), None
-            unpaid = self.unpaid_fines(mid)
-            if s["block_if_unpaid_fine"] and unpaid > 0:
-                return False, "fine_block", (member["name"], unpaid), None
-            key = self.title_key(book)
-            ready = [h for h in self.holds() if h["title_key"] == key and h["status"] == "ready" and h["member_id"] != mid]
-            if ready:
-                return False, "hold_other", (ready[0]["member_name"],), None
-            seq = max([int(l["id"].split("-")[-1]) for l in self.loans()], default=0) + 1
-            due = today + timedelta(days=int(s["loan_days"].get(member["type"], 14)))
-            loan = {"id": f"L-{seq:06d}", "accession_no": acc, "title": book["title"], "member_id": mid, "member_name": member["name"],
-                    "member_type": member["type"], "issued_on": str(today), "due_on": str(due), "renewals": 0,
-                    "returned_on": "", "fine": 0.0, "fine_paid": False, "fine_waived": False, "issued_by": by}
-            self.b.put(self.p + "loans/" + loan["id"], loan)
-            for h in self.holds():
-                if h["title_key"] == key and h["member_id"] == mid and h["status"] in ("waiting", "ready"):
-                    self.b.put(self.p + "holds/" + h["id"], {**h, "status": "done"})
-            self._touch()
-            return True, "issued", (member["name"], str(due)), loan
-
-    def return_book(self, acc, by, collect_now=False):
-        """Returns (ok, message key, args, loan, hold_for)  - hold_for = name of the reader whose reservation is now ready."""
-        with _LOCK:
-            acc = self.clean_acc(acc)
-            loan, book = self.loan_for_book(acc), self.get_book(acc)
-            if not loan:
-                return False, "not_issued", (), None, None
-            fine = self.fine_for(loan, book=book)
-            loan = {**loan, "returned_on": str(_lib_today()), "returned_by": by, "fine": fine,
-                    "fine_paid": bool(collect_now and fine > 0), "fine_waived": False}
-            self.b.put(self.p + "loans/" + loan["id"], loan)
-            hold_for = None
-            key = self.title_key(book) if book else None
-            waiting = sorted([h for h in self.holds() if h["title_key"] == key and h["status"] == "waiting"], key=lambda h: h["id"])
-            if waiting:
-                h = waiting[0]
-                self.b.put(self.p + "holds/" + h["id"], {**h, "status": "ready",
-                           "ready_until": str(_lib_today() + timedelta(days=int(self.settings()["hold_days"])))})
-                hold_for = h["member_name"]
-            self._touch()
-            return True, "returned", (loan["member_name"],), loan, hold_for
-
-    def renew(self, acc, by):
-        with _LOCK:
-            s, acc = self.settings(), self.clean_acc(acc)
-            loan, book = self.loan_for_book(acc), self.get_book(acc)
-            if not loan:
-                return False, "not_issued", (), None
-            if int(loan.get("renewals", 0)) >= int(s["max_renewals"]):
-                return False, "renew_limit", (s["max_renewals"],), None
-            due = _lib_date(loan["due_on"])
-            if due and due < _lib_today():
-                return False, "renew_overdue", (), None
-            key = self.title_key(book) if book else None
-            if any(h["title_key"] == key and h["status"] in ("waiting", "ready") and h["member_id"] != loan["member_id"] for h in self.holds()):
-                return False, "renew_hold", (), None
-            new_due = _lib_today() + timedelta(days=int(s["loan_days"].get(loan["member_type"], 14)))
-            loan = {**loan, "due_on": str(new_due), "renewals": int(loan.get("renewals", 0)) + 1}
-            self.b.put(self.p + "loans/" + loan["id"], loan)
-            self._touch()
-            return True, "renewed", (str(new_due),), loan
-
-    def mark_lost(self, acc, by):
-        with _LOCK:
-            acc = self.clean_acc(acc)
-            book = self.get_book(acc)
-            charge = float((book or {}).get("price") or 0)
-            loan = self.loan_for_book(acc)
-            if loan:
-                self.b.put(self.p + "loans/" + loan["id"], {**loan, "returned_on": str(_lib_today()), "returned_by": by, "lost": True,
-                                                            "fine": charge, "fine_paid": False, "fine_waived": False})
-            self.update_book(acc, {"status": "Lost"})
-            return charge
-
-    def settle_fine(self, loan_id, how):
-        """how = 'paid' or 'waived'."""
-        with _LOCK:
-            loan = self.b.get(self.p + "loans/" + loan_id, None)
-            if loan:
-                loan["fine_paid" if how == "paid" else "fine_waived"] = True
-                self.b.put(self.p + "loans/" + loan_id, loan)
-                self._touch()
-
-    # ---------------- reservations (holds) ----------------
-    def holds(self):
-        return sorted([d for _, d in self.b.docs(self.p + "holds/")], key=lambda h: h["id"])
-
-    def place_hold(self, acc, member_id):
-        with _LOCK:
-            book, mid = self.get_book(acc), self.clean_member(member_id)
-            member = self.get_member(mid)
-            if not book or not member:
-                return False, "no_member", (mid,)
-            key = self.title_key(book)
-            active = self.active_loans()
-            copies = self.copies_of(book)
-            if any(self.loan_for_book(c["accession_no"], active) and self.loan_for_book(c["accession_no"], active)["member_id"] == mid for c in copies) \
-                    or any(h["title_key"] == key and h["member_id"] == mid and h["status"] in ("waiting", "ready") for h in self.holds()):
-                return False, "hold_exists", ()
-            if any(c.get("status", "In library") == "In library" and c.get("lendable", True) and not self.loan_for_book(c["accession_no"], active) for c in copies):
-                return False, "hold_available", ()
-            seq = max([int(h["id"].split("-")[-1]) for h in self.holds()], default=0) + 1
-            hold = {"id": f"H-{seq:06d}", "title_key": key, "title": book["title"], "member_id": mid, "member_name": member["name"],
-                    "placed_on": str(_lib_today()), "status": "waiting", "ready_until": ""}
-            self.b.put(self.p + "holds/" + hold["id"], hold)
-            self._touch()
-            return True, "hold_placed", ()
-
-    def cancel_hold(self, hold_id):
-        with _LOCK:
-            h = self.b.get(self.p + "holds/" + hold_id, None)
-            if h:
-                self.b.put(self.p + "holds/" + hold_id, {**h, "status": "cancelled"})
-                self._touch()
-
-    # ---------------- book requests (suggestions) ----------------
-    def requests(self):
-        return sorted([d for _, d in self.b.docs(self.p + "requests/")], key=lambda r: r["id"], reverse=True)
-
-    def add_request(self, title, author, note, by):
-        with _LOCK:
-            seq = max([int(r["id"].split("-")[-1]) for r in self.requests()], default=0) + 1
-            rid = f"R-{seq:05d}"
-            self.b.put(self.p + "requests/" + rid, {"id": rid, "title": _clean_text(title, 200), "author": _clean_text(author, 120),
-                                                    "note": _clean_text(note, 400), "requested_by": _clean_text(by, 80),
-                                                    "date": str(_lib_today()), "status": "New", "remark": ""})
-            return rid
-
-    def update_request(self, rid, status, remark):
-        with _LOCK:
-            r = self.b.get(self.p + "requests/" + rid, None)
-            if r:
-                self.b.put(self.p + "requests/" + rid, {**r, "status": status, "remark": _clean_text(remark, 300)})
 
 
 # ======================================================================
@@ -2680,16 +2321,14 @@ def goto(page):
 def show_df(df, container=None):
     """Table with translated column headers (and PASS/FAIL, question-type values)."""
     d = df.rename(columns=lambda c: tr(c))
-    seen, cols = {}, []                                  # two headings may translate to the same words: keep them distinct
-    for c in d.columns:
-        n = seen.get(c, 0)
-        seen[c] = n + 1
-        cols.append(c if n == 0 else c + " " * n)
-    d.columns = cols
-    for i in range(len(d.columns)):
-        if d.iloc[:, i].dtype == object:
-            d.isetitem(i, d.iloc[:, i].map(lambda v: tr(v) if v in ("PASS", "FAIL", "MCQ", "SHORT", "LONG", "CODE") else v))
-    (container or st).dataframe(d, hide_index=True)
+    for col in d.columns:
+        if d[col].dtype == object:
+            d[col] = d[col].map(lambda v: tr(v) if v in ("PASS", "FAIL", "MCQ", "SHORT", "LONG", "CODE") else v)
+    # Marks are displayed to one decimal place; stored/calculated values remain unchanged.
+    marks_columns = [c for c in d.columns if str(c).strip().lower() in
+                     {"marks", "max", "obtained", "marks awarded", "পূর্ণমান", "নম্বর", "প্রাপ্ত নম্বর"}]
+    number_config = {c: st.column_config.NumberColumn(format="%.1f") for c in marks_columns}
+    (container or st).dataframe(d, hide_index=True, column_config=number_config or None)
 
 P_TESTS = "🧪 Tests"
 P_ROSTER = "👥 Students"
@@ -2697,6 +2336,8 @@ TEACHER_PAGES |= {P_TESTS, P_ROSTER}
 
 P_FAQ = "❓ FAQ"
 P_REVIEWS = "⭐ Reviews & Feedback"
+
+P_LIBRARY = "📖 Department Library"
 
 
 def render_footer():
@@ -2709,11 +2350,6 @@ def render_footer():
         + "</div>",
         unsafe_allow_html=True,
     )
-
-P_LIBRARY = "📖 Library"
-P_LIBDESK = "🏛️ Library Desk"
-P_LIBSTOCK = "🗂️ Library Stock"
-TEACHER_PAGES |= {P_LIBDESK, P_LIBSTOCK}
 
 
 # ======================================================================
@@ -2809,7 +2445,7 @@ def build_report_pdf(sub, dept):
             f"{q['max_marks']:.1f}", f"{awarded:.1f}",
             Paragraph(clean(sub.get("remarks", {}).get(qid, "")), body),
         ])
-    rows.append(["", Paragraph("<b>TOTAL</b>", body), "", f"{t['max']:.1f}", f"{t['obtained']:.1f}", ""])
+    rows.append(["", Paragraph("<b>TOTAL</b>", body), "", f"{t['max']:g}", f"{t['obtained']:g}", ""])
     mt = Table(rows, colWidths=[12 * mm, 58 * mm, 25 * mm, 12 * mm, 17 * mm, 46 * mm], repeatRows=1)
     mt.setStyle(TableStyle([
         ("FONTNAME", (0, 0), (-1, -1), font), ("FONTSIZE", (0, 0), (-1, -1), 9),
@@ -2823,8 +2459,8 @@ def build_report_pdf(sub, dept):
 
     res_col = colors.HexColor("#0a8f5a") if t["passed"] else colors.HexColor("#c0143c")
     summ = Table([[
-        Paragraph(f"<b>Total</b><br/>{t['obtained']:.1f} / {t['max']:.1f}", body),
-        Paragraph(f"<b>Percentage</b><br/>{t['percent']:.1f}%", body),
+        Paragraph(f"<b>Total</b><br/>{t['obtained']:g} / {t['max']:g}", body),
+        Paragraph(f"<b>Percentage</b><br/>{t['percent']:.2f}%", body),
         Paragraph(f"<b>Grade</b><br/>{clean(t['grade'])} ({clean(t['grade_desc'])})", body),
         Paragraph(f"<b>Result</b><br/><font color='{res_col.hexval()}'><b>{'PASS' if t['passed'] else 'FAIL'}</b></font>", body),
     ]], colWidths=[43 * mm] * 4)
@@ -2875,7 +2511,7 @@ def build_report_html(sub, dept):
         rows += (f"<tr><td>{e(q['number'])}</td><td>{topic}</td><td>{e(q['type'].upper())}</td>"
                  f"<td class='c'>{q['max_marks']:.1f}</td><td class='c'>{got:.1f}</td><td>{e(sub.get('remarks', {}).get(qid, ''))}</td></tr>")
     rows += (f"<tr class='tot'><td></td><td><b>{lab('TOTAL', 'মোট')}</b></td><td></td>"
-             f"<td class='c'>{t['max']:.1f}</td><td class='c'>{t['obtained']:.1f}</td><td></td></tr>")
+             f"<td class='c'>{t['max']:g}</td><td class='c'>{t['obtained']:g}</td><td></td></tr>")
     result = "<b class='ok'>PASS / পাস</b>" if t["passed"] else "<b class='bad'>FAIL / ফেল</b>"
     feedback = (f"<h3>{lab('Overall Feedback', 'সামগ্রিক মন্তব্য')}</h3><p>{e(sub['overall_feedback'])}</p>" if sub.get("overall_feedback") else "")
 
@@ -2906,8 +2542,8 @@ def build_report_html(sub, dept):
 <h3>{lab("Marks Statement", "নম্বরের বিবরণ")}</h3>
 <table class="m"><tr><th>{lab("Q.No", "প্রশ্ন নং")}</th><th>{lab("Question / Topic", "প্রশ্ন / বিষয়")}</th><th>{lab("Type", "ধরন")}</th>
 <th>{lab("Max", "পূর্ণমান")}</th><th>{lab("Awarded", "প্রাপ্ত")}</th><th>{lab("Faculty Remark", "শিক্ষকের মন্তব্য")}</th></tr>{rows}</table>
-<table class="sum"><tr><td><b>{lab("Total", "মোট")}</b><br>{t['obtained']:.1f} / {t['max']:.1f}</td>
-<td><b>{lab("Percentage", "শতকরা")}</b><br>{t['percent']:.1f}%</td>
+<table class="sum"><tr><td><b>{lab("Total", "মোট")}</b><br>{t['obtained']:g} / {t['max']:g}</td>
+<td><b>{lab("Percentage", "শতকরা")}</b><br>{t['percent']:.2f}%</td>
 <td><b>{lab("Grade", "গ্রেড")}</b><br>{e(t['grade'])} ({e(t['grade_desc'])})</td>
 <td><b>{lab("Result", "ফলাফল")}</b><br>{result}</td></tr></table>
 {feedback}
@@ -3202,6 +2838,21 @@ input::placeholder,textarea::placeholder{color:#94a3b8 !important;-webkit-text-f
 .stApp [data-testid="stDateInput"]>div,.stApp [data-testid="stDateInput"]>div div,.stApp [data-testid="stDateInput"]>div button,
 .stApp [data-testid="stTimeInput"]>div,.stApp [data-testid="stTimeInput"]>div div{background-color:#121629 !important;}
 .stApp [data-testid="stMultiSelect"] [data-tag] button{background-color:transparent !important;}
+
+/* Study Materials: make the full-PDF link match the dark screenshot-download panel. */
+.stApp [data-testid="stLinkButton"] a{
+  background:rgba(27,10,61,.95) !important;
+  color:#ffffff !important;
+  -webkit-text-fill-color:#ffffff !important;
+  border:1px solid rgba(0,229,255,.55) !important;
+  border-radius:12px !important;
+  box-shadow:0 0 16px rgba(0,229,255,.18) !important;
+}
+.stApp [data-testid="stLinkButton"] a:hover{
+  background:linear-gradient(135deg,#24104f,#142448) !important;
+  border-color:#00e5ff !important;
+  color:#ffffff !important;
+}
 </style>
 """
 
@@ -3653,7 +3304,7 @@ def _render_pick(store):
         with st.expander(f"{icon} {tr(t['title'])}", expanded=True):
             if t.get("instructions"):
                 st.info(t["instructions"])
-            meta = [trf("{0} question(s)", len(t["question_ids"])), trf("Total marks: {0:.1f}", total)]
+            meta = [trf("{0} question(s)", len(t["question_ids"])), trf("Total marks: {0:g}", total)]
             if t.get("duration_min"):
                 meta.append(trf("Time limit: {0} min", t["duration_min"]))
             st.caption(" · ".join(meta))
@@ -3722,23 +3373,11 @@ def _timer(deadline):
 
 
 # ------------------------------------------------------------------ step 1: answer
-@st.cache_data(max_entries=80, ttl=900, show_spinner=False)
-def _qimage_bytes(dept, rel):
-    return DeptStore(dept).read_qimage(rel)
-
-
-def show_question_image(store, q):
-    """The picture of a question (formulas / diagrams), if it has one."""
-    if q.get("image"):
-        data = _qimage_bytes(store.dept, q["image"])
-        if data:
-            st.image(data)
-
-
-def _question_header(store, q):
+def _question_header(q):
+    # Do not pass the question body through str.format: LaTeX uses braces extensively.
+    st.markdown(f"#### Q{html_escape(str(q['number']))}.")
+    st.markdown(q["question"])
     tag = f" · _{q['identifier']}_" if q.get("identifier") else ""
-    st.markdown(trf("#### Q{0}. {1}", q['number'], q['question']))
-    show_question_image(store, q)
     st.caption(trf("{0:.1f} mark(s) · {1}{2}", q['max_marks'], QUESTION_TYPES.get(q['type'], q['type']), tag))
 
 
@@ -3764,7 +3403,7 @@ def _render_answer(store, t, questions, deadline):
 
     for q in questions:
         qid = q["id"]
-        _question_header(store, q)
+        _question_header(q)
         if q["type"] == "mcq":
             st.radio(tr("Choose"), q["options"], index=None, key=f"w_choice_{qid}", label_visibility="collapsed")
         elif q["type"] == "short":
@@ -3813,7 +3452,7 @@ def _render_review(store, t, questions, deadline):
     missing = []
     for q in questions:
         a = d["answers"].get(str(q["id"]), {})
-        _question_header(store, q)
+        _question_header(q)
         if not _is_answered(q, a):
             missing.append(q["number"])
             st.error(tr("⚠️ Not answered"))
@@ -3853,7 +3492,7 @@ def _final_submit(store, t, questions, auto=False):
     deadline = attempt_deadline(t, parse_dt(ss["stu_started"]))
     late = bool(deadline and now() > deadline + timedelta(seconds=LATE_GRACE_SECONDS))
     pin = None if student else f"{secrets.randbelow(10 ** 6):06d}"
-    paper = [{k: q.get(k, "") for k in ("id", "number", "identifier", "type", "question", "options", "answer", "max_marks", "image")}
+    paper = [{k: q[k] for k in ("id", "number", "identifier", "type", "question", "options", "answer", "max_marks")}
              for q in sorted(questions, key=lambda q: natural_key(q["number"]))]
     marks, answers = {}, {}
     for q in questions:
@@ -3902,7 +3541,7 @@ def _render_done():
         st.info(tr("Your result will appear under **My Report Card** after your teacher finishes the evaluation."))
     if r["mcq_total"]:
         c1, c2 = st.columns(2)
-        c1.metric(tr("MCQ marks (auto-graded)"), f"{r['mcq_got']:.1f} / {r['mcq_total']:.1f}")
+        c1.metric(tr("MCQ marks (auto-graded)"), f"{r['mcq_got']:g} / {r['mcq_total']:g}")
         c2.metric(tr("Other answers"), tr("Awaiting faculty evaluation ⏳"))
     if r["pin"]:
         st.download_button(tr("📥 Download Submission Receipt"),
@@ -4074,75 +3713,6 @@ def _material_link(dept, mid, stamp):
     return DeptStore(dept).material_link(mid)
 
 
-MAX_SHOT_PAGES = 30
-
-
-def _parse_pages(text, n):
-    """'3' / '2-5' / '1,4,7-9' -> sorted page numbers inside 1..n (empty list if nothing valid)."""
-    text = re.sub(r"\s*-\s*", "-", text.strip())
-    pages = set()
-    for part in re.split(r"[,;\s]+", text):
-        m = re.fullmatch(r"(\d+)-(\d+)", part)
-        if m:
-            a, b = sorted((int(m.group(1)), int(m.group(2))))
-            pages.update(range(a, b + 1))
-        elif part.isdigit():
-            pages.add(int(part))
-    return sorted(p for p in pages if 1 <= p <= n)
-
-
-def _render_pages(dept, mid, stamp, pages, scale, stem):
-    """Selected PDF pages as pictures: one PNG, or a ZIP of PNGs. Returns (bytes, file name, mime type)."""
-    data = _material_bytes(dept, mid, stamp)
-    try:
-        import pypdfium2 as pdfium
-        pdf = pdfium.PdfDocument(data)
-        images = [pdf[p - 1].render(scale=scale).to_pil().convert("RGB") for p in pages]
-    except ImportError:
-        from pdf2image import convert_from_bytes
-        images = [convert_from_bytes(data, dpi=int(72 * scale), first_page=p, last_page=p)[0].convert("RGB") for p in pages]
-    blobs = []
-    for img in images:
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=True)
-        blobs.append(buf.getvalue())
-    if len(blobs) == 1:
-        return blobs[0], f"{stem}_page_{pages[0]}.png", "image/png"
-    zbuf = io.BytesIO()
-    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_STORED) as z:
-        for p, blob in zip(pages, blobs):
-            z.writestr(f"{stem}_page_{p:03d}.png", blob)
-    return zbuf.getvalue(), f"{stem}_pages_{pages[0]}-{pages[-1]}.zip", "application/zip"
-
-
-def _screenshot_tool(store, m, mid, n_pages, current_page):
-    st.markdown(tr("##### 📸 Save pages as pictures (screenshots)"))
-    c1, c2 = st.columns([3, 2])
-    txt = c1.text_input(tr("Pages to capture (examples: 3 · 2-5 · 1,4,7)"), value=str(current_page), key=f"shot_pages_{mid}_{lang()}")
-    quality = c2.radio(tr("Picture quality"), [2.0, 3.0], horizontal=True, key=f"shot_q_{mid}_{lang()}",
-                       format_func=lambda s: tr("Standard") if s == 2.0 else tr("High (sharper, larger file)"))
-    if st.button(tr("📸 Create screenshot"), key=f"shot_go_{mid}", **STRETCH):
-        pages = _parse_pages(txt, n_pages)
-        if not pages:
-            st.error(trf("Please enter valid page numbers between 1 and {0}.", n_pages))
-        elif len(pages) > MAX_SHOT_PAGES:
-            st.error(trf("You can capture at most {0} pages at a time.", MAX_SHOT_PAGES))
-        else:
-            stem = re.sub(r"[^A-Za-z0-9_-]+", "_", m["title"]).strip("_")[:40] or "material"
-            try:
-                with st.spinner(tr("Creating the picture(s)…")):
-                    blob, fname, mime = _render_pages(store.dept, mid, m["uploaded_at"], pages, quality, stem)
-                ss[f"shot_{mid}"] = {"data": blob, "name": fname, "mime": mime, "n": len(pages)}
-            except Exception:
-                ss.pop(f"shot_{mid}", None)
-                st.error(tr("Screenshot could not be created for this file."))
-    out = ss.get(f"shot_{mid}")
-    if out:
-        st.success(trf("Ready: {0} page(s) captured.", out["n"]))
-        st.download_button(tr("⬇️ Download picture (PNG)") if out["mime"] == "image/png" else tr("⬇️ Download pictures (ZIP)"),
-                           out["data"], file_name=out["name"], mime=out["mime"], key=f"shot_dl_{mid}", **STRETCH)
-
-
 def _office_text(data, kind):
     """Plain text of a .docx / .pptx (no pictures or layout). Returns '' when nothing can be read."""
     try:
@@ -4170,23 +3740,55 @@ def _preview(store, m, mid, data):
     name = m["filename"].lower()
     ext = name.rsplit(".", 1)[-1] if "." in name else ""
     if ext == "pdf":
-        n, page = None, 1
         try:
             _, n = _pdf_page(store.dept, mid, m["uploaded_at"], 0)
+            page = 1
             if n > 1:
                 c1, c2 = st.columns([1, 3])
                 page = c1.number_input(tr("Page"), 1, n, 1, key=f"pv_pg_{mid}_{lang()}")
                 c2.markdown("<br>", unsafe_allow_html=True)
                 c2.caption(trf("of {0} page(s)", n))
             png, _ = _pdf_page(store.dept, mid, m["uploaded_at"], int(page) - 1)
-            st.image(png)
+            st.image(png, caption=trf("Page {0}", int(page)))
+
+            # Let readers save one page or a selection of pages as image snapshots.
+            with st.expander(tr("📸 Save page screenshot(s)"), expanded=False):
+                selected_pages = st.multiselect(
+                    tr("Choose page(s) to save"),
+                    options=list(range(1, n + 1)),
+                    default=[int(page)],
+                    key=f"mat_screenshot_pages_{mid}_{lang()}",
+                )
+                if selected_pages:
+                    if len(selected_pages) == 1:
+                        shot, _ = _pdf_page(store.dept, mid, m["uploaded_at"], selected_pages[0] - 1)
+                        st.download_button(
+                            tr("⬇️ Download page as PNG"), shot,
+                            file_name=f"{Path(m['filename']).stem}_page_{selected_pages[0]}.png",
+                            mime="image/png", key=f"mat_shot_png_{mid}_{selected_pages[0]}",
+                            **STRETCH,
+                        )
+                    else:
+                        shots = io.BytesIO()
+                        with zipfile.ZipFile(shots, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                            for selected_page in selected_pages:
+                                page_png, _ = _pdf_page(store.dept, mid, m["uploaded_at"], selected_page - 1)
+                                archive.writestr(
+                                    f"{Path(m['filename']).stem}_page_{selected_page}.png", page_png
+                                )
+                        st.download_button(
+                            tr("⬇️ Download selected pages as PNGs (ZIP)"), shots.getvalue(),
+                            file_name=f"{Path(m['filename']).stem}_selected_pages.zip",
+                            mime="application/zip", key=f"mat_shot_zip_{mid}_{lang()}",
+                            **STRETCH,
+                        )
+                else:
+                    st.caption(tr("Select at least one page to enable downloading."))
         except Exception:
             st.warning(tr("Preview not available for this PDF (it may be password-protected or damaged). Please download it."))
         link = _material_link(store.dept, mid, m["uploaded_at"])
         if link:
             st.link_button(tr("🔗 Open the full PDF in a new tab"), link)
-        if n:
-            _screenshot_tool(store, m, mid, n, int(page))
     elif ext in ("png", "jpg", "jpeg"):
         try:
             st.image(data, width=700)
@@ -4442,7 +4044,7 @@ def render_tests_manager(store, user):
             "ID": t["id"], "Title": t["title"], "Status": tr(STATUS_LABELS[_status(t)]),
             "Opens": (t.get("open_at") or "—")[:16], "Closes": (t.get("close_at") or "—")[:16],
             "Minutes": str(t.get("duration_min") or "—"), "Questions": len(t["question_ids"]),
-            "Marks": f"{sum(by_q[i]['max_marks'] for i in t['question_ids'] if i in by_q):.1f}",
+            "Marks": sum(by_q[i]["max_marks"] for i in t["question_ids"] if i in by_q),
             "Submissions": counts.get(t["id"], 0),
         } for t in tests]))
         by_id = {t["id"]: t for t in tests}
@@ -4788,794 +4390,8 @@ def render_reviews(user):
 
 
 # ======================================================================
-# VIEWS/LIBRARY — Departmental library - public catalogue (OPAC), digital copies, 'My Account', reservations and book requests.
-# ======================================================================
-SHOW_MAX = 300
-
-
-# ------------------------------------------------------------------ shared helpers (also used by the librarian pages)
-@st.cache_data(max_entries=8, ttl=180, show_spinner=False)
-def catalogue_data(dept, version):
-    lib = LibraryStore(dept)
-    return lib.books(), lib.active_loans()
-
-
-def book_state(book, loan):
-    """'Issued' / 'Available' / 'Lost' / 'Withdrawn' / 'Reference only'."""
-    if book.get("status", "In library") != "In library":
-        return book["status"]
-    if loan:
-        return "Issued"
-    return "Available" if book.get("lendable", True) else "Reference only"
-
-
-def group_titles(books, loans):
-    """[{key, book (first copy), copies:[...], available:int}] grouped by title + authors + edition."""
-    by_acc = {l["accession_no"]: l for l in loans}
-    groups = {}
-    for b in books:
-        g = groups.setdefault(LibraryStore.title_key(b), {"key": LibraryStore.title_key(b), "book": b, "copies": [], "available": 0})
-        g["copies"].append(b)
-        if book_state(b, by_acc.get(b["accession_no"])) == "Available":
-            g["available"] += 1
-    return list(groups.values()), by_acc
-
-
-def msg(key, args):
-    return trf(LIB_MSG[key], *args)
-
-
-@st.cache_data(max_entries=40, ttl=900, show_spinner=False)
-def _ebook_page(dept, acc, stamp, page):
-    import pypdfium2 as pdfium
-    pdf = pdfium.PdfDocument(LibraryStore(dept).read_ebook(acc))
-    n = len(pdf)
-    img = pdf[min(page, n - 1)].render(scale=1.5).to_pil().convert("RGB")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
-    return buf.getvalue(), n
-
-
-def _details(book):
-    rows = [("Accession No.", book["accession_no"]), ("Author(s)", book.get("authors")), ("Edition", book.get("edition")),
-            ("Volume", book.get("volume")), ("Publisher", book.get("publisher")), ("Place of publication", book.get("place")),
-            ("Year", book.get("year")), ("Pages", book.get("pages")), ("ISBN", book.get("isbn")), ("Class No.", book.get("class_no")),
-            ("Book No.", book.get("book_no")), ("Subject", book.get("subject")), ("Keywords", book.get("keywords")),
-            ("Language", tr(book.get("language", "")) if book.get("language") else ""), ("Type", tr(book.get("resource_type", "")) if book.get("resource_type") else "")]
-    c1, c2 = st.columns(2)
-    shown = [(k, v) for k, v in rows if v not in (None, "", 0)]
-    for i, (k, v) in enumerate(shown):
-        (c1 if i % 2 == 0 else c2).markdown(f"**{tr(k)}:** {v}")
-
-
-# ------------------------------------------------------------------ catalogue
-def _catalogue_tab(lib, student):
-    books, loans = catalogue_data(lib.dept, lib.version())
-    if not books:
-        st.info(tr("The library catalogue of this department is empty. Please check back later."))
-        return
-    groups, by_acc = group_titles(books, loans)
-    c1, c2, c3, c4 = st.columns([3, 2, 2, 2])
-    q = c1.text_input(tr("Search title, author, subject, ISBN or accession no."), key=f"lib_q_{lang()}").strip().lower()
-    subjects = sorted({b.get("subject", "") for b in books if b.get("subject")})
-    subj = c2.selectbox(tr("Subject"), [""] + subjects, key=f"lib_subj_{lang()}", format_func=lambda x: tr("All subjects") if not x else x)
-    langs = sorted({b.get("language", "") for b in books if b.get("language")})
-    lng = c3.selectbox(tr("Language"), [""] + langs, key=f"lib_lang_{lang()}", format_func=lambda x: tr("All languages") if not x else tr(x))
-    avail = c4.selectbox(tr("Availability"), ["all", "available"], key=f"lib_av_{lang()}",
-                         format_func=lambda x: tr("All books") if x == "all" else tr("Available now"))
-
-    def hit(g):
-        b = g["book"]
-        hay = " ".join(str(b.get(k, "")) for k in ("title", "subtitle", "authors", "subject", "keywords", "isbn", "publisher", "class_no")).lower()
-        hay += " " + " ".join(c["accession_no"].lower() for c in g["copies"])
-        return ((not q or q in hay) and (not subj or b.get("subject") == subj) and (not lng or b.get("language") == lng)
-                and (avail == "all" or g["available"] > 0))
-    found = [g for g in groups if hit(g)]
-    st.caption(trf("{0} title(s) · {1} copies in the department library", len(found), sum(len(g["copies"]) for g in found)))
-    if not found:
-        st.warning(tr("No book matches your search."))
-        return
-    found = found[:SHOW_MAX]
-    show_df(pd.DataFrame([{"Title": g["book"]["title"], "Author(s)": g["book"].get("authors", ""), "Edition": g["book"].get("edition", ""),
-                           "Year": g["book"].get("year", ""), "Subject": g["book"].get("subject", ""),
-                           "Copies": len(g["copies"]), "Available": g["available"]} for g in found]))
-    pick = st.selectbox(tr("Open a book to see its details"), range(len(found)), key=f"lib_pick_{lang()}",
-                        format_func=lambda i: f"{found[i]['book']['title']} — {found[i]['book'].get('authors', '')}")
-    g = found[pick]
-    b = g["book"]
-    st.markdown("### " + b["title"] + (f" — {b['subtitle']}" if b.get("subtitle") else ""))
-    _details(b)
-    st.markdown(tr("##### 📚 Copies"))
-    show_df(pd.DataFrame([{"Accession No.": c["accession_no"], "Copy": c.get("copy_no", ""), "Location": c.get("location", ""),
-                           "Status": tr(book_state(c, by_acc.get(c["accession_no"]))),
-                           "Due date": by_acc[c["accession_no"]]["due_on"] if c["accession_no"] in by_acc else ""} for c in g["copies"]]))
-    if g["available"] == 0 and any(c.get("lendable", True) and c.get("status", "In library") == "In library" for c in g["copies"]):
-        if student:
-            if st.button(tr("📌 Reserve this book"), key=f"lib_hold_{g['key']}", **STRETCH):
-                ok, key, args = lib.place_hold(g["copies"][0]["accession_no"], student["key"])
-                (st.success if ok else st.warning)(msg(key, args))
-        else:
-            st.info(tr("All copies are issued. Sign in with your roll number and PIN to reserve this book."))
-    _ebook_block(lib, g["copies"])
-
-
-def _ebook_block(lib, copies):
-    ebooks = [c for c in copies if c.get("ebook")]
-    if not ebooks:
-        return
-    e = ebooks[0]
-    st.markdown(tr("##### 💻 Digital copy"))
-    with st.expander(tr("📖 Read online"), expanded=False):
-        try:
-            _, n = _ebook_page(lib.dept, e["accession_no"], e["ebook"]["size"], 0)
-            page = 1
-            if n > 1:
-                page = st.number_input(tr("Page"), 1, n, 1, key=f"lib_pg_{e['accession_no']}")
-                st.caption(trf("of {0} page(s)", n))
-            png, _ = _ebook_page(lib.dept, e["accession_no"], e["ebook"]["size"], int(page) - 1)
-            st.image(png)
-        except Exception:
-            st.warning(tr("Preview not available for this digital copy."))
-    if e["ebook"].get("download"):
-        data = lib.read_ebook(e["accession_no"])
-        if data:
-            st.download_button(trf("⬇️ Download {0}", e["ebook"]["name"]), data, file_name=e["ebook"]["name"], mime="application/pdf",
-                               key=f"lib_dl_{e['accession_no']}", **STRETCH)
-    else:
-        st.caption(tr("This digital copy can be read online only."))
-
-
-# ------------------------------------------------------------------ my account
-def _account_tab(lib, student):
-    if not student:
-        st.info(tr("Sign in with your roll number and PIN (on the Take Assessment page) to see your library account."))
-        return
-    member = lib.get_member(student["key"])
-    if not member:
-        st.warning(tr("You are not a library member yet. Please ask the librarian to register you."))
-        return
-    s = lib.settings()
-    loans = lib.loans()
-    mine = [l for l in loans if l["member_id"] == member["id"]]
-    active = [l for l in mine if not l.get("returned_on")]
-    books = {b["accession_no"]: b for b in lib.books()}
-    today = pd.Timestamp(time.strftime("%Y-%m-%d"))
-    c1, c2, c3 = st.columns(3)
-    c1.metric(tr("Books with you"), f"{len(active)} / {s['max_books'].get(member['type'], 3)}")
-    c2.metric(tr("Unpaid fines"), f"₹{lib.unpaid_fines(member['id'], loans):.2f}")
-    c3.metric(tr("Loan period"), trf("{0} days", s["loan_days"].get(member["type"], 14)))
-    st.markdown(tr("##### 📗 Books you have now"))
-    if active:
-        rows = []
-        for l in active:
-            due = pd.Timestamp(l["due_on"])
-            late = max(0, (today - due).days)
-            rows.append({"Accession No.": l["accession_no"], "Title": l["title"], "Issued": l["issued_on"], "Due date": l["due_on"],
-                         "Days late": late, "Fine so far": f"₹{lib.fine_for(l, book=books.get(l['accession_no'])):.2f}"})
-        show_df(pd.DataFrame(rows))
-        pick = st.selectbox(tr("Renew a book"), [l["accession_no"] for l in active], key=f"lib_renew_{lang()}",
-                            format_func=lambda a: f"{a} · {next(l['title'] for l in active if l['accession_no'] == a)}")
-        if st.button(tr("🔄 Renew"), key="lib_renew_go", **STRETCH):
-            ok, key, args, _ = lib.renew(pick, member["name"])
-            (st.success if ok else st.error)(msg(key, args))
-            if ok:
-                st.rerun()
-    else:
-        st.info(tr("You have no books issued."))
-    holds = [h for h in lib.holds() if h["member_id"] == member["id"] and h["status"] in ("waiting", "ready")]
-    if holds:
-        st.markdown(tr("##### 📌 Your reservations"))
-        for h in holds:
-            a, b = st.columns([4, 1])
-            a.markdown(f"**{h['title']}** — " + (trf("ready for you until {0}", h["ready_until"]) if h["status"] == "ready" else tr("waiting")))
-            if b.button(tr("Cancel"), key=f"lib_hc_{h['id']}"):
-                lib.cancel_hold(h["id"])
-                st.rerun()
-    done = [l for l in mine if l.get("returned_on")]
-    if done:
-        st.markdown(tr("##### 🕘 Your borrowing history"))
-        show_df(pd.DataFrame([{"Accession No.": l["accession_no"], "Title": l["title"], "Issued": l["issued_on"], "Returned": l["returned_on"],
-                               "Fine": f"₹{float(l.get('fine') or 0):.2f}" if float(l.get("fine") or 0) else ""} for l in done[:100]]))
-
-
-# ------------------------------------------------------------------ book requests
-def _request_tab(lib, student):
-    st.caption(tr("Cannot find a book? Suggest it — the librarian reviews every request."))
-    with st.form("lib_request", clear_on_submit=True):
-        title = st.text_input(tr("Title of the book"))
-        author = st.text_input(tr("Author(s)"))
-        note = st.text_area(tr("Why do you need it? (optional)"), max_chars=400)
-        name = student["name"] + f" ({student['roll']})" if student else st.text_input(tr("Your name and roll number"))
-        go = st.form_submit_button(tr("📨 Send request"), **STRETCH)
-    if go:
-        if len(title.strip()) < 3:
-            st.error(tr("Please type the title of the book."))
-        elif time.time() - ss.get("lib_req_last", 0) < 120:
-            st.error(tr("Please wait a minute before sending another request."))
-        else:
-            lib.add_request(title, author, note, name)
-            ss["lib_req_last"] = time.time()
-            st.success(tr("Thank you! Your request has been sent to the librarian."))
-
-
-def render_library(lib):
-    banner(tr("📖 Departmental Library"), trf("Department of {0} — search the catalogue, read digital copies, reserve and request books", lib.dept))
-    try:
-        student = current_student(lib.dept)
-        t_cat, t_acc, t_req = st.tabs([tr("🔍 Catalogue"), tr("👤 My Library Account"), tr("📝 Request a Book")])
-        with t_cat:
-            _catalogue_tab(lib, student)
-        with t_acc:
-            _account_tab(lib, student)
-        with t_req:
-            _request_tab(lib, student)
-    except StorageError as e:
-        st.error(str(e))
-
-
-# ======================================================================
-# VIEWS/LIBDESK — Library desk (teachers / admin): issue, return, renew, members, overdue & fines, reservations, requests, reports.
-# ======================================================================
-def _today():
-    return pd.Timestamp(now().date())
-
-
-def _late_days(loan):
-    return max(0, (_today() - pd.Timestamp(loan["due_on"])).days)
-
-
-def _csv(df, name, label):
-    st.download_button(label, df.to_csv(index=False).encode("utf-8-sig"), file_name=name, mime="text/csv", key=f"dl_{name}", **STRETCH)
-
-
-# ------------------------------------------------------------------ issue / return / renew
-def _circulation_tab(lib, user):
-    ver = ss.setdefault("lib_ver", 0)
-    left, right = st.columns(2)
-    with left:
-        st.markdown(tr("#### 📤 Issue a book"))
-        mid = st.text_input(tr("Member ID (roll number / staff ID)"), key=f"lib_im_{ver}").strip()
-        acc = st.text_input(tr("Accession No. (scan or type)"), key=f"lib_ia_{ver}").strip()
-        if mid:
-            m = lib.get_member(mid)
-            if m:
-                s = lib.settings()
-                out = [l for l in lib.active_loans() if l["member_id"] == m["id"]]
-                st.caption(trf("👤 {0} · {1} · books out: {2}/{3} · unpaid fines: ₹{4:.2f}", m["name"], tr(LIB_MEMBER_TYPES.get(m["type"], m["type"])),
-                               len(out), s["max_books"].get(m["type"], 3), lib.unpaid_fines(m["id"])))
-            else:
-                st.caption(tr("Member not found."))
-        if acc:
-            b = lib.get_book(acc)
-            if b:
-                st.caption(f"📘 {b['title']} — {b.get('authors', '')}")
-        if st.button(tr("✅ Issue"), type="primary", key="lib_issue_go", disabled=not (mid and acc), **STRETCH):
-            ok, key, args, _ = lib.issue(acc, mid, user["username"])
-            (st.success if ok else st.error)(msg(key, args))
-            if ok:
-                ss["lib_ver"] = ver + 1
-                ss["lib_flash"] = msg(key, args)
-                st.rerun()
-        if "lib_flash" in ss:
-            st.success(ss.pop("lib_flash"))
-    with right:
-        st.markdown(tr("#### 📥 Return or renew a book"))
-        racc = st.text_input(tr("Accession No. (scan or type)"), key=f"lib_ra_{ver}").strip()
-        loan = lib.loan_for_book(racc) if racc else None
-        if racc and not loan:
-            st.caption(tr("This book is not currently issued."))
-        if loan:
-            book = lib.get_book(racc)
-            fine = lib.fine_for(loan, book=book)
-            st.info(trf("**{0}**\n\nIssued to **{1}** ({2}) on {3} · due **{4}** · renewals: {5}", loan["title"], loan["member_name"], loan["member_id"],
-                        loan["issued_on"], loan["due_on"], loan.get("renewals", 0)))
-            if fine > 0:
-                st.warning(trf("Overdue by {0} day(s). Fine: ₹{1:.2f}", _late_days(loan), fine))
-            collect = st.checkbox(tr("Fine collected now"), value=True, key=f"lib_col_{ver}") if fine > 0 else False
-            c1, c2 = st.columns(2)
-            if c1.button(tr("↩️ Return"), type="primary", key="lib_return_go", **STRETCH):
-                ok, key, args, _, hold_for = lib.return_book(racc, user["username"], collect_now=collect)
-                ss["lib_flash_r"] = (msg(key, args) + (f"  ·  ₹{fine:.2f}" if fine > 0 else ""), hold_for)
-                ss["lib_ver"] = ver + 1
-                st.rerun()
-            if c2.button(tr("🔄 Renew"), key="lib_renew_go2", **STRETCH):
-                ok, key, args, _ = lib.renew(racc, user["username"])
-                (st.success if ok else st.error)(msg(key, args))
-                if ok:
-                    ss["lib_ver"] = ver + 1
-            with st.expander(tr("⚠️ Mark this book as lost")):
-                sure = st.checkbox(tr("I confirm the book is lost"), key=f"lib_lost_ok_{ver}")
-                if st.button(tr("Mark as lost"), key="lib_lost_go", disabled=not sure):
-                    charge = lib.mark_lost(racc, user["username"])
-                    ss["lib_flash_r"] = (msg("lost", (charge,)), None)
-                    ss["lib_ver"] = ver + 1
-                    st.rerun()
-        if "lib_flash_r" in ss:
-            text, hold_for = ss.pop("lib_flash_r")
-            st.success(text)
-            if hold_for:
-                st.warning(trf("📌 Reserved for {0} — keep this book aside.", hold_for))
-
-
-# ------------------------------------------------------------------ members
-def _members_tab(lib):
-    members = lib.members()
-    loans = lib.loans()
-    c1, c2 = st.columns([3, 2])
-    c1.metric(tr("Members"), len(members))
-    if c2.button(tr("👥 Add all students of the class list as members"), **STRETCH):
-        st.success(trf("{0} new member(s) added.", lib.import_members_from_roster()))
-        st.rerun()
-    if members:
-        show_df(pd.DataFrame([{"Member ID": m["id"], "Name": m["name"], "Type": tr(LIB_MEMBER_TYPES.get(m["type"], m["type"])),
-                               "Semester": m.get("semester", ""), "Books out": sum(1 for l in loans if l["member_id"] == m["id"] and not l.get("returned_on")),
-                               "Unpaid fines": f"₹{lib.unpaid_fines(m['id'], loans):.2f}", "Status": tr("Active") if m.get("status", "active") == "active" else tr("Blocked")}
-                              for m in members]))
-        pick = st.selectbox(tr("Select member"), [m["id"] for m in members], key=f"lib_mem_{lang()}",
-                            format_func=lambda i: f"{i} · {lib.get_member(i)['name']}")
-        m = lib.get_member(pick)
-        a, b, c = st.columns(3)
-        blocked = m.get("status", "active") != "active"
-        if a.button(tr("✅ Unblock") if blocked else tr("⛔ Block"), key="lib_block", **STRETCH):
-            lib.save_member({**m, "status": "active" if blocked else "blocked"})
-            st.rerun()
-        ok = b.checkbox(tr("Confirm deletion"), key=f"lib_memdel_ok_{pick}")
-        if c.button(tr("🗑️ Delete member"), key="lib_memdel", **STRETCH):
-            if not ok:
-                st.warning(tr("Tick **Confirm deletion** first."))
-            elif not lib.delete_member(pick):
-                st.error(tr("This member still has books issued."))
-            else:
-                st.rerun()
-        hist = [l for l in loans if l["member_id"] == pick]
-        if hist:
-            show_df(pd.DataFrame([{"Accession No.": l["accession_no"], "Title": l["title"], "Issued": l["issued_on"], "Due date": l["due_on"],
-                                   "Returned": l.get("returned_on", ""), "Fine": f"₹{float(l.get('fine') or 0):.2f}" if float(l.get("fine") or 0) else ""} for l in hist[:60]]))
-    st.markdown(tr("#### ➕ Add a member"))
-    with st.form("lib_addmem", clear_on_submit=True):
-        a, b = st.columns(2)
-        mid = a.text_input(tr("Member ID (roll number / staff ID)"))
-        name = b.text_input(tr("Name"))
-        c, d = st.columns(2)
-        mtype = c.selectbox(tr("Member type"), list(LIB_MEMBER_TYPES), format_func=lambda t: tr(LIB_MEMBER_TYPES[t]))
-        sem = d.text_input(tr("Semester / Designation (optional)"))
-        go = st.form_submit_button(tr("Add member"), **STRETCH)
-    if go:
-        if not mid.strip() or not name.strip():
-            st.error(tr("Enter a member ID and a name."))
-        elif lib.get_member(mid):
-            st.error(tr("A member with this ID already exists."))
-        else:
-            lib.save_member({"id": mid, "name": name.strip(), "type": mtype, "semester": sem.strip()})
-            st.rerun()
-
-
-# ------------------------------------------------------------------ overdue & fines
-def _overdue_tab(lib):
-    books = {b["accession_no"]: b for b in lib.books()}
-    active = lib.active_loans()
-    over = [l for l in active if _late_days(l) > 0]
-    c1, c2, c3 = st.columns(3)
-    c1.metric(tr("Books issued now"), len(active))
-    c2.metric(tr("Overdue books"), len(over))
-    pending = [l for l in lib.loans() if float(l.get("fine") or 0) > 0 and not l.get("fine_paid") and not l.get("fine_waived")]
-    c3.metric(tr("Unpaid fines"), f"₹{sum(float(l['fine']) for l in pending):.2f}")
-    st.markdown(tr("#### ⏰ Overdue books"))
-    if over:
-        df = pd.DataFrame([{"Accession No.": l["accession_no"], "Title": l["title"], "Member ID": l["member_id"], "Name": l["member_name"],
-                            "Due date": l["due_on"], "Days late": _late_days(l), "Fine so far": f"₹{lib.fine_for(l, book=books.get(l['accession_no'])):.2f}"}
-                           for l in sorted(over, key=lambda l: l["due_on"])])
-        show_df(df)
-        _csv(df, "overdue_books.csv", tr("📥 Download overdue list (CSV)"))
-    else:
-        st.success(tr("No overdue books 🎉"))
-    st.markdown(tr("#### 💰 Unpaid fines"))
-    if pending:
-        show_df(pd.DataFrame([{"Loan": l["id"], "Member ID": l["member_id"], "Name": l["member_name"], "Title": l["title"], "Fine": f"₹{float(l['fine']):.2f}"} for l in pending]))
-        pick = st.selectbox(tr("Select a fine"), [l["id"] for l in pending], key=f"lib_fine_{lang()}",
-                            format_func=lambda i: next(f"{l['id']} · {l['member_name']} · ₹{float(l['fine']):.2f}" for l in pending if l["id"] == i))
-        a, b = st.columns(2)
-        if a.button(tr("💵 Mark as paid"), **STRETCH):
-            lib.settle_fine(pick, "paid")
-            st.rerun()
-        if b.button(tr("🤝 Waive the fine"), **STRETCH):
-            lib.settle_fine(pick, "waived")
-            st.rerun()
-    else:
-        st.info(tr("No unpaid fines."))
-
-
-# ------------------------------------------------------------------ reservations & requests
-def _holds_tab(lib):
-    st.markdown(tr("#### 📌 Reservations"))
-    holds = [h for h in lib.holds() if h["status"] in ("waiting", "ready")]
-    if holds:
-        show_df(pd.DataFrame([{"Title": h["title"], "Member ID": h["member_id"], "Name": h["member_name"], "Placed": h["placed_on"],
-                               "Status": tr("Ready (kept aside)") if h["status"] == "ready" else tr("Waiting"), "Keep until": h.get("ready_until", "")} for h in holds]))
-        pick = st.selectbox(tr("Select a reservation"), [h["id"] for h in holds], key=f"lib_hold_{lang()}",
-                            format_func=lambda i: next(f"{h['title']} · {h['member_name']}" for h in holds if h["id"] == i))
-        if st.button(tr("Cancel this reservation"), **STRETCH):
-            lib.cancel_hold(pick)
-            st.rerun()
-    else:
-        st.info(tr("No active reservations."))
-    st.markdown(tr("#### 📝 Book requests from readers"))
-    reqs = lib.requests()
-    if reqs:
-        show_df(pd.DataFrame([{"Request": r["id"], "Title": r["title"], "Author(s)": r["author"], "Requested by": r["requested_by"], "Date": r["date"],
-                               "Status": tr(r["status"]), "Remark": r.get("remark", "")} for r in reqs]))
-        pick = st.selectbox(tr("Select a request"), [r["id"] for r in reqs], key=f"lib_req_{lang()}",
-                            format_func=lambda i: next(f"{r['title']} · {r['requested_by']}" for r in reqs if r["id"] == i))
-        a, b = st.columns(2)
-        status = a.selectbox(tr("New status"), LIB_REQUEST_STATUSES, format_func=tr, key=f"lib_reqst_{lang()}")
-        remark = b.text_input(tr("Remark (optional)"), key="lib_reqrem")
-        if st.button(tr("💾 Update request"), **STRETCH):
-            lib.update_request(pick, status, remark)
-            st.rerun()
-    else:
-        st.info(tr("No requests yet."))
-
-
-# ------------------------------------------------------------------ reports
-def _reports_tab(lib):
-    books, loans = catalogue_data(lib.dept, lib.version())
-    all_loans = lib.loans()
-    if not books:
-        st.info(tr("The accession register is empty."))
-        return
-    groups, by_acc = group_titles(books, loans)
-    states = [book_state(b, by_acc.get(b["accession_no"])) for b in books]
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric(tr("Titles"), len(groups))
-    c2.metric(tr("Copies (accessions)"), len(books))
-    c3.metric(tr("Available now"), states.count("Available"))
-    c4.metric(tr("Issued now"), states.count("Issued"))
-    c5, c6, c7, c8 = st.columns(4)
-    c5.metric(tr("Lost"), states.count("Lost"))
-    c6.metric(tr("Withdrawn"), states.count("Withdrawn"))
-    c7.metric(tr("Total value of books"), f"₹{sum(float(b.get('price') or 0) for b in books if b.get('status', 'In library') != 'Withdrawn'):.2f}")
-    c8.metric(tr("Fines collected"), f"₹{sum(float(l.get('fine') or 0) for l in all_loans if l.get('fine_paid')):.2f}")
-    if all_loans:
-        top = pd.Series([l["title"] for l in all_loans]).value_counts().head(10)
-        st.markdown(tr("**Most borrowed books**"))
-        st.bar_chart(top, color="#00e5ff")
-        per_month = pd.Series([l["issued_on"][:7] for l in all_loans]).value_counts().sort_index()
-        st.markdown(tr("**Books issued per month**"))
-        st.bar_chart(per_month, color="#ff2e97")
-    subj = pd.Series([b.get("subject") or "—" for b in books]).value_counts()
-    st.markdown(tr("**Books by subject**"))
-    st.bar_chart(subj, color="#ffd400")
-    st.markdown(tr("#### 📥 Downloads"))
-    reg = pd.DataFrame([{k: v for k, v in b.items() if k not in ("ebook",)} | {"state": s} for b, s in zip(books, states)])
-    _csv(reg, f"{lib.slug}_accession_register.csv", tr("📥 Accession register (CSV)"))
-    if all_loans:
-        _csv(pd.DataFrame(all_loans), f"{lib.slug}_circulation_history.csv", tr("📥 Circulation history (CSV)"))
-
-
-def render_library_desk(lib, user):
-    banner(tr("🏛️ Library Desk"), trf("Department of {0} — issue, return, members, fines and reports", lib.dept))
-    try:
-        t1, t2, t3, t4, t5 = st.tabs([tr("🔁 Issue / Return"), tr("👥 Members"), tr("⏰ Overdue & Fines"), tr("📌 Reservations & Requests"), tr("📊 Reports")])
-        with t1:
-            _circulation_tab(lib, user)
-        with t2:
-            _members_tab(lib)
-        with t3:
-            _overdue_tab(lib)
-        with t4:
-            _holds_tab(lib)
-        with t5:
-            _reports_tab(lib)
-    except StorageError as e:
-        st.error(str(e))
-
-
-# ======================================================================
-# VIEWS/LIBSTOCK — Library stock (teachers / admin): accession register, add books & copies, bulk import, edit/withdraw, barcode labels, rules.
-# ======================================================================
-CSV_FIELDS = ["accession_no", "title", "subtitle", "authors", "edition", "volume", "publisher", "place", "year", "pages", "isbn", "class_no",
-              "book_no", "subject", "keywords", "language", "resource_type", "source", "vendor", "price", "bill_no", "bill_date", "location",
-              "condition", "copies", "remarks"]
-TEMPLATE = ",".join(CSV_FIELDS) + "\n,Concepts of Physics,,H. C. Verma,2,1,Bharati Bhawan,Patna,2019,450,978-81-7709-187-5,530,VER,Physics,mechanics,English,Book,Purchase,ABC Books,420,B-101,2024-01-10,Shelf A1,Good,3,\n"
-SYNONYMS = {"accession": "accession_no", "accession no": "accession_no", "acc no": "accession_no", "author": "authors", "author(s)": "authors",
-            "class no": "class_no", "call no": "class_no", "ddc": "class_no", "book no": "book_no", "cost": "price", "copies": "copies",
-            "no of copies": "copies", "date of accession": "date_accessioned", "type": "resource_type"}
-
-
-def _num(text, default=0.0):
-    try:
-        return float(str(text).replace(",", "").replace("₹", "").strip())
-    except ValueError:
-        return default
-
-
-# ------------------------------------------------------------------ the full book form (add + edit)
-def _fields(k, b=None):
-    """Draws every accession-register field; returns the values as a dict."""
-    b = b or {}
-    val = lambda key, d="": b.get(key, d)
-    c1, c2 = st.columns(2)
-    title = c1.text_input(tr("Title *"), value=val("title"), key=f"{k}_title")
-    subtitle = c2.text_input(tr("Subtitle"), value=val("subtitle"), key=f"{k}_sub")
-    c1, c2, c3 = st.columns([3, 1, 1])
-    authors = c1.text_input(tr("Author(s) *"), value=val("authors"), key=f"{k}_auth")
-    edition = c2.text_input(tr("Edition"), value=val("edition"), key=f"{k}_ed")
-    volume = c3.text_input(tr("Volume"), value=val("volume"), key=f"{k}_vol")
-    c1, c2, c3, c4 = st.columns([3, 2, 1, 1])
-    publisher = c1.text_input(tr("Publisher"), value=val("publisher"), key=f"{k}_pub")
-    place = c2.text_input(tr("Place of publication"), value=val("place"), key=f"{k}_place")
-    year = c3.text_input(tr("Year"), value=str(val("year")), key=f"{k}_year")
-    pages = c4.text_input(tr("Pages"), value=str(val("pages")), key=f"{k}_pages")
-    c1, c2, c3 = st.columns(3)
-    isbn = c1.text_input(tr("ISBN"), value=val("isbn"), key=f"{k}_isbn")
-    class_no = c2.text_input(tr("Class No."), value=val("class_no"), key=f"{k}_cls", help=tr("Classification number, e.g. DDC 530"))
-    book_no = c3.text_input(tr("Book No."), value=val("book_no"), key=f"{k}_bno")
-    c1, c2 = st.columns(2)
-    subject = c1.text_input(tr("Subject"), value=val("subject"), key=f"{k}_subj")
-    keywords = c2.text_input(tr("Keywords"), value=val("keywords"), key=f"{k}_kw")
-    c1, c2, c3 = st.columns(3)
-    language = c1.selectbox(tr("Language"), LIB_LANGUAGES, index=LIB_LANGUAGES.index(val("language", "English")) if val("language", "English") in LIB_LANGUAGES else 0,
-                            format_func=tr, key=f"{k}_lang")
-    rtype = c2.selectbox(tr("Type"), LIB_RESOURCE_TYPES, index=LIB_RESOURCE_TYPES.index(val("resource_type", "Book")) if val("resource_type", "Book") in LIB_RESOURCE_TYPES else 0,
-                         format_func=tr, key=f"{k}_rtype")
-    source = c3.selectbox(tr("Source"), LIB_SOURCES, index=LIB_SOURCES.index(val("source", "Purchase")) if val("source", "Purchase") in LIB_SOURCES else 0,
-                          format_func=tr, key=f"{k}_src")
-    c1, c2, c3, c4 = st.columns(4)
-    vendor = c1.text_input(tr("Vendor / Donor"), value=val("vendor"), key=f"{k}_vend")
-    price = c2.number_input(tr("Price (₹)"), min_value=0.0, step=10.0, value=float(val("price", 0.0) or 0.0), format="%.2f", key=f"{k}_price")
-    bill_no = c3.text_input(tr("Bill No."), value=val("bill_no"), key=f"{k}_bill")
-    bill_date = c4.text_input(tr("Bill date (YYYY-MM-DD)"), value=val("bill_date"), key=f"{k}_bdate")
-    c1, c2 = st.columns(2)
-    location = c1.text_input(tr("Shelf / Location"), value=val("location"), key=f"{k}_loc")
-    cond = c2.selectbox(tr("Condition"), LIB_CONDITIONS, index=LIB_CONDITIONS.index(val("condition", "Good")) if val("condition", "Good") in LIB_CONDITIONS else 0,
-                        format_func=tr, key=f"{k}_cond")
-    remarks = st.text_area(tr("Remarks"), value=val("remarks"), key=f"{k}_rem")
-    return {"title": title.strip(), "subtitle": subtitle.strip(), "authors": authors.strip(), "edition": edition.strip(), "volume": volume.strip(),
-            "publisher": publisher.strip(), "place": place.strip(), "year": year.strip(), "pages": pages.strip(), "isbn": isbn.strip(),
-            "class_no": class_no.strip(), "book_no": book_no.strip(), "subject": subject.strip(), "keywords": keywords.strip(),
-            "language": language, "resource_type": rtype, "source": source, "vendor": vendor.strip(), "price": float(price),
-            "bill_no": bill_no.strip(), "bill_date": bill_date.strip(), "location": location.strip(), "condition": cond, "remarks": remarks.strip()}
-
-
-# ------------------------------------------------------------------ add a book
-def _add_tab(lib, user):
-    ver = ss.setdefault("lstock_ver", 0)
-    if "lstock_ok" in ss:
-        st.success(ss.pop("lstock_ok"))
-    st.caption(trf("Next accession number: **{0}**. Leave the accession box empty to use it.", lib.next_accession()))
-    with st.form(f"lib_add_{ver}"):
-        c1, c2, c3 = st.columns(3)
-        acc = c1.text_input(tr("Accession No. (optional)"), key=f"la_acc_{ver}")
-        acc_date = c2.date_input(tr("Date of accession"), value=now().date(), key=f"la_date_{ver}")
-        copies = c3.number_input(tr("Number of copies"), min_value=1, max_value=100, value=1, step=1, key=f"la_n_{ver}")
-        data = _fields(f"la{ver}")
-        c1, c2 = st.columns([3, 1])
-        ebook = c1.file_uploader(tr("Digital copy (PDF) — optional"), type=["pdf"], key=f"la_ebook_{ver}")
-        allow = c2.checkbox(tr("Readers may download it"), value=False, key=f"la_allow_{ver}")
-        go = st.form_submit_button(tr("💾 Save to the accession register"), type="primary", **STRETCH)
-    if go:
-        if not data["title"] or not data["authors"]:
-            st.error(tr("Title and author are required."))
-            return
-        if ebook is not None and ebook.size > MAX_MATERIAL_MB * 1024 * 1024:
-            st.error(trf("The digital copy is larger than {0} MB.", MAX_MATERIAL_MB))
-            return
-        try:
-            first = lib.add_book({**data, "date_accessioned": str(acc_date), "created_by": user["username"],
-                                  "copy_no": "1" if copies > 1 else ""}, acc=acc)
-        except ValueError as e:
-            st.error(trf("Accession number {0} already exists.", str(e)))
-            return
-        made = [first] + (lib.add_copies(first, int(copies) - 1) if copies > 1 else [])
-        if ebook is not None:
-            lib.save_ebook(first, ebook.name, ebook.getvalue(), allow)
-        ss["lstock_ok"] = trf("Saved: {0}", ", ".join(made))
-        ss["lstock_ver"] = ver + 1
-        st.rerun()
-
-
-# ------------------------------------------------------------------ bulk import
-def _parse_csv(text):
-    text = text.lstrip("\ufeff").strip()
-    if not text:
-        return []
-    first = text.splitlines()[0]
-    delim = max(",\t;", key=first.count) if any(d in first for d in ",\t;") else ","
-    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
-    head = [SYNONYMS.get(h.strip().lower(), h.strip().lower().replace(" ", "_")) for h in rows[0]]
-    return [dict(zip(head, [c.strip() for c in r])) for r in rows[1:] if any(c.strip() for c in r)]
-
-
-def _import_tab(lib, user):
-    st.caption(tr("Import an existing accession register. The first row must contain the column names (download the template)."))
-    st.download_button(tr("📄 Download CSV template"), TEMPLATE.encode("utf-8"), file_name="library_import_template.csv", mime="text/csv", **STRETCH)
-    up = st.file_uploader(tr("Upload the register (CSV)"), type=["csv", "txt"], key="lib_csv")
-    if up is not None and st.button(tr("📥 Import books"), type="primary", **STRETCH):
-        rows = _parse_csv(up.getvalue().decode("utf-8-sig", errors="replace"))
-        if not rows:
-            st.error(tr("No rows found. Check the first (header) row."))
-            return
-        added, skipped = 0, []
-        with st.spinner(tr("Importing…")):
-            for i, r in enumerate(rows[:2000], 2):
-                if not r.get("title"):
-                    skipped.append(f"row {i}: no title")
-                    continue
-                meta = {k: r.get(k, "") for k in CSV_FIELDS if k not in ("accession_no", "copies", "price")}
-                meta.update(price=_num(r.get("price")), created_by=user["username"], language=r.get("language") or "English",
-                            resource_type=r.get("resource_type") or "Book", source=r.get("source") or "Purchase",
-                            condition=r.get("condition") or "Good", date_accessioned=r.get("date_accessioned") or str(now().date()))
-                try:
-                    first = lib.add_book(meta, acc=r.get("accession_no", ""))
-                    n = max(1, int(_num(r.get("copies"), 1)))
-                    if n > 1:
-                        lib.add_copies(first, n - 1)
-                    added += n
-                except ValueError as e:
-                    skipped.append(f"row {i}: {e} already exists")
-        st.success(trf("Imported {0} accession(s).", added))
-        if skipped:
-            st.warning(trf("{0} row(s) skipped:", len(skipped)) + " " + "; ".join(skipped[:15]))
-
-
-# ------------------------------------------------------------------ register (view / edit / withdraw)
-def _register_tab(lib, user):
-    books, loans = catalogue_data(lib.dept, lib.version())
-    if not books:
-        st.info(tr("The accession register is empty."))
-        return
-    _, by_acc = group_titles(books, loans)
-    c1, c2, c3 = st.columns([3, 2, 2])
-    q = c1.text_input(tr("Search the register"), key=f"lib_rq_{lang()}").strip().lower()
-    st_filter = c2.selectbox(tr("Status"), ["", "Available", "Issued", "Lost", "Withdrawn", "Reference only"], key=f"lib_rs_{lang()}",
-                             format_func=lambda x: tr("All") if not x else tr(x))
-    show = [b for b in books if (not q or q in " ".join(str(v) for v in b.values()).lower()) and (not st_filter or book_state(b, by_acc.get(b["accession_no"])) == st_filter)]
-    c3.metric(tr("Accessions shown"), len(show))
-    show_df(pd.DataFrame([{"Accession No.": b["accession_no"], "Date": b.get("date_accessioned", ""), "Title": b["title"], "Author(s)": b.get("authors", ""),
-                           "Edition": b.get("edition", ""), "Publisher": b.get("publisher", ""), "Year": b.get("year", ""), "Class No.": b.get("class_no", ""),
-                           "Price": f"₹{float(b.get('price') or 0):.2f}", "Location": b.get("location", ""),
-                           "Status": tr(book_state(b, by_acc.get(b["accession_no"])))} for b in show[:500]]))
-    if not show:
-        return
-    pick = st.selectbox(tr("Select an accession to edit"), [b["accession_no"] for b in show[:500]], key=f"lib_edit_{lang()}",
-                        format_func=lambda a: f"{a} · {lib.get_book(a)['title']}")
-    b = lib.get_book(pick)
-    st.markdown(trf("#### ✏️ Edit {0}", pick))
-    with st.form(f"lib_edit_form_{pick}"):
-        data = _fields(f"le_{pick}", b)
-        c1, c2 = st.columns(2)
-        status = c1.selectbox(tr("Book status"), LIB_BOOK_STATUSES, index=LIB_BOOK_STATUSES.index(b.get("status", "In library")), format_func=tr, key=f"le_st_{pick}")
-        lendable = c2.checkbox(tr("Can be issued to readers"), value=b.get("lendable", True), key=f"le_len_{pick}")
-        c1, c2 = st.columns([3, 1])
-        ebook = c1.file_uploader(tr("Digital copy (PDF) — add or replace"), type=["pdf"], key=f"le_eb_{pick}")
-        allow = c2.checkbox(tr("Readers may download it"), value=bool((b.get("ebook") or {}).get("download")), key=f"le_dl_{pick}")
-        save = st.form_submit_button(tr("💾 Save changes"), type="primary", **STRETCH)
-    if save:
-        if not data["title"] or not data["authors"]:
-            st.error(tr("Title and author are required."))
-        else:
-            lib.update_book(pick, {**data, "status": status, "lendable": lendable})
-            if ebook is not None:
-                lib.save_ebook(pick, ebook.name, ebook.getvalue(), allow)
-            elif b.get("ebook"):
-                lib.update_book(pick, {"ebook": {**b["ebook"], "download": allow}})
-            st.success(tr("Saved."))
-            st.rerun()
-    a, c, d = st.columns(3)
-    n = a.number_input(tr("Add more copies of this title"), min_value=1, max_value=50, value=1, key=f"le_nc_{pick}")
-    if c.button(tr("➕ Add copies"), key=f"le_addc_{pick}", **STRETCH):
-        st.success(trf("Added: {0}", ", ".join(lib.add_copies(pick, int(n)))))
-        st.rerun()
-    ok = d.checkbox(tr("Confirm deletion"), key=f"le_delok_{pick}")
-    if d.button(tr("🗑️ Delete this accession"), key=f"le_del_{pick}", **STRETCH):
-        if not ok:
-            st.warning(tr("Tick **Confirm deletion** first."))
-        elif lib.delete_book(pick):
-            st.rerun()
-        else:
-            st.error(tr("This book has lending history, so it cannot be deleted. Set its status to Withdrawn instead."))
-
-
-# ------------------------------------------------------------------ barcode labels
-def build_labels_pdf(books, dept):
-    from reportlab.graphics.barcode import code128
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.units import mm
-    from reportlab.pdfgen import canvas
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=A4)
-    W, H = A4
-    cols, rows, margin = 3, 8, 8 * mm
-    lw, lh = (W - 2 * margin) / cols, (H - 2 * margin) / rows
-    latin = lambda t: str(t).encode("latin-1", "replace").decode("latin-1")
-    for i, b in enumerate(books):
-        pos = i % (cols * rows)
-        if i and pos == 0:
-            c.showPage()
-        x, y = margin + (pos % cols) * lw, H - margin - (pos // cols + 1) * lh
-        c.setLineWidth(0.4)
-        c.rect(x + 1.5 * mm, y + 1.5 * mm, lw - 3 * mm, lh - 3 * mm)
-        c.setFont("Helvetica-Bold", 8)
-        c.drawCentredString(x + lw / 2, y + lh - 7 * mm, latin(f"{INSTITUTION_NAME} - {dept}")[:46])
-        bc = code128.Code128(b["accession_no"], barHeight=9 * mm, barWidth=0.32 * mm)
-        bc.drawOn(c, x + (lw - bc.width) / 2, y + lh - 20 * mm)
-        c.setFont("Helvetica-Bold", 11)
-        c.drawCentredString(x + lw / 2, y + lh - 25 * mm, b["accession_no"])
-        c.setFont("Helvetica", 9)
-        c.drawCentredString(x + lw / 2, y + 4.5 * mm, latin(" ".join(filter(None, [b.get("class_no"), b.get("book_no")])) or "-")[:40])
-    c.save()
-    return buf.getvalue()
-
-
-def _labels_tab(lib):
-    books, _ = catalogue_data(lib.dept, lib.version())
-    if not books:
-        st.info(tr("The accession register is empty."))
-        return
-    st.caption(tr("Print barcode labels (24 per A4 page) to stick on the books. A barcode scanner types the accession number into the Library Desk."))
-    accs = [b["accession_no"] for b in books]
-    c1, c2 = st.columns(2)
-    a = c1.selectbox(tr("From accession"), accs, key=f"lib_lf_{lang()}")
-    z = c2.selectbox(tr("To accession"), accs, index=len(accs) - 1, key=f"lib_lt_{lang()}")
-    i, j = sorted((accs.index(a), accs.index(z)))
-    chosen = books[i:j + 1][:240]
-    st.caption(trf("{0} label(s) will be printed.", len(chosen)))
-    if st.button(tr("🏷️ Create the label sheet"), **STRETCH):
-        ss["lib_labels"] = build_labels_pdf(chosen, lib.dept)
-    if ss.get("lib_labels"):
-        st.download_button(tr("⬇️ Download labels (PDF)"), ss["lib_labels"], file_name=f"{lib.slug}_labels.pdf", mime="application/pdf", **STRETCH)
-
-
-# ------------------------------------------------------------------ lending rules
-def _settings_tab(lib):
-    s = lib.settings()
-    with st.form("lib_settings"):
-        st.markdown(tr("##### 📏 Lending rules"))
-        cols = st.columns(3)
-        loan, maxb = {}, {}
-        for col, (t, label) in zip(cols, LIB_MEMBER_TYPES.items()):
-            loan[t] = col.number_input(trf("Loan days — {0}", tr(label)), 1, 365, int(s["loan_days"].get(t, 14)), key=f"ls_ld_{t}")
-            maxb[t] = col.number_input(trf("Max books — {0}", tr(label)), 1, 50, int(s["max_books"].get(t, 3)), key=f"ls_mb_{t}")
-        c1, c2, c3, c4 = st.columns(4)
-        fine = c1.number_input(tr("Fine per day (₹)"), 0.0, 1000.0, float(s["fine_per_day"]), step=0.5, format="%.2f", key="ls_fine")
-        grace = c2.number_input(tr("Grace days"), 0, 30, int(s["grace_days"]), key="ls_grace")
-        renew = c3.number_input(tr("Max renewals"), 0, 10, int(s["max_renewals"]), key="ls_ren")
-        hold = c4.number_input(tr("Reservation kept (days)"), 1, 30, int(s["hold_days"]), key="ls_hold")
-        cap = st.checkbox(tr("A fine never exceeds the price of the book"), value=bool(s["cap_fine_at_price"]), key="ls_cap")
-        b1 = st.checkbox(tr("Do not issue to a member who has an overdue book"), value=bool(s["block_if_overdue"]), key="ls_b1")
-        b2 = st.checkbox(tr("Do not issue to a member who has an unpaid fine"), value=bool(s["block_if_unpaid_fine"]), key="ls_b2")
-        prefix = st.text_input(tr("Accession number prefix"), value=s.get("accession_prefix", ""), max_chars=8, key="ls_prefix",
-                               help=tr("Empty = first three letters of the department, e.g. PHY"))
-        go = st.form_submit_button(tr("💾 Save the rules"), type="primary", **STRETCH)
-    if go:
-        lib.save_settings({**s, "loan_days": loan, "max_books": maxb, "fine_per_day": float(fine), "grace_days": int(grace), "max_renewals": int(renew),
-                           "hold_days": int(hold), "cap_fine_at_price": cap, "block_if_overdue": b1, "block_if_unpaid_fine": b2,
-                           "accession_prefix": re.sub(r"[^A-Za-z0-9]", "", prefix).upper()})
-        st.success(tr("Saved."))
-
-
-def render_library_stock(lib, user):
-    banner(tr("🗂️ Library Stock"), trf("Department of {0} — accession register, new books, labels and lending rules", lib.dept))
-    try:
-        t1, t2, t3, t4, t5 = st.tabs([tr("➕ Add a book"), tr("📥 Bulk import"), tr("🗂️ Accession register"), tr("🏷️ Labels"), tr("⚙️ Lending rules")])
-        with t1:
-            _add_tab(lib, user)
-        with t2:
-            _import_tab(lib, user)
-        with t3:
-            _register_tab(lib, user)
-        with t4:
-            _labels_tab(lib)
-        with t5:
-            _settings_tab(lib)
-    except StorageError as e:
-        st.error(str(e))
-
-
-# ======================================================================
 # VIEWS/BENGALI — Bengali writing helper for teachers: phonetic typing (English letters -> Bengali script) and optional online translation.
 # ======================================================================
-# ---------------------------------------------------------------------------- phonetic converter
 # Capital letters are different sounds: T/D/N = retroflex ট/ড/ণ, O = ও/ো, I = ঈ, U = ঊ, S... see the cheat sheet below.
 CONSONANTS = {
     "k": "ক", "kh": "খ", "g": "গ", "gh": "ঘ", "Ng": "ঙ", "c": "চ", "ch": "ছ", "chh": "ছ", "j": "জ", "jh": "ঝ", "NG": "ঞ",
@@ -5584,7 +4400,7 @@ CONSONANTS = {
     "sh": "শ", "Sh": "ষ", "s": "স", "h": "হ", "R": "ড়", "Rh": "ঢ়",
     "q": "ক", "kSh": "ক্ষ", "kkh": "ক্ষ", "GY": "জ্ঞ", "x": "ক্স",
 }
-SIGNS = {"ng": "ং", "::": "ঃ", "^": "ঁ", "``": "ৎ"}          # never join into a conjunct
+SIGNS = {"ng": "ং", ":": "ঃ", "^": "ঁ", "``": "ৎ"}          # never join into a conjunct
 VOWELS = {                                                     # token: (independent letter, vowel sign after a consonant)
     "a": ("আ", "া"), "i": ("ই", "ি"), "I": ("ঈ", "ী"), "u": ("উ", "ু"), "U": ("ঊ", "ূ"),
     "rri": ("ঋ", "ৃ"), "e": ("এ", "ে"), "oi": ("ঐ", "ৈ"), "OI": ("ঐ", "ৈ"), "O": ("ও", "ো"),
@@ -5608,6 +4424,9 @@ def to_bengali(text, digits=False, danda=True):
             after_consonant, i = False, j + 1
             continue
         tok = next((t for t in _TOKENS if text.startswith(t, i)), None)
+        if tok is None and ch.isascii() and ch.isupper():   # capital with no special meaning (B, K, P, A ...): treat as lower case
+            text = text[:i] + ch.lower() + text[i + 1:]
+            continue
         if tok is None:
             if danda and ch == "." and (i + 1 >= n or text[i + 1].isspace()) and not (out and out[-1][-1:].isdigit()):
                 out.append("।")
@@ -5641,7 +4460,7 @@ CHEAT_SHEET = """
 | k kh g gh | ক খ গ ঘ | Ng | ঙ | c ch (chh) j jh | চ ছ জ ঝ |
 | T Th D Dh N | ট ঠ ড ঢ ণ | t th d dh n | ত থ দ ধ ন | p ph b bh m | প ফ ব ভ ম |
 | z y r l | য য় র ল | sh Sh s h | শ ষ স হ | R Rh | ড় ঢ় |
-| kSh / kkh | ক্ষ | GY | জ্ঞ | `` :: ^ | ৎ ঃ ঁ |
+| kSh / kkh | ক্ষ | GY | জ্ঞ | `` : ^ | ৎ ঃ ঁ |
 """
 EXAMPLES = "ami bhalObasi → আমি ভালোবাসি · bangla → বাংলা · proshno → প্রশ্ন · bidyaloy → বিদ্যালয় · uttor → উত্তর · tOmar nam ki? → তোমার নাম কি?"
 
@@ -5658,6 +4477,130 @@ def translate_en_bn(text):
                      params={"client": "gtx", "sl": "en", "tl": "bn", "dt": "t", "q": text[:2000]}, timeout=12)
     r.raise_for_status()
     return parse_translation(r.json())
+
+
+# ---------------------------------------------------------------------------- word-by-word chooser (Google Input Tools + our own conversion)
+GOOGLE_INPUT_URL = "https://inputtools.google.com/request"   # the service behind Google's Bengali typing
+GOOGLE_INPUT_ITC = "bn-t-i0-und"                             # Bengali transliteration
+BN_MAX_CHOOSER_WORDS = 200                                   # more words than this fall back to our own conversion
+_G_CACHE, _G_LOCK = {}, threading.Lock()
+_WORD_TOKEN_RX = re.compile(r"\{[^}]*\}?|[A-Za-z][A-Za-z:^`]*|\s+|\d+|.", re.S)
+
+
+def _google_fetch(word):
+    """Bengali candidates for one Roman word, best first. Raises if the service cannot be reached (so failures are never cached)."""
+    with _G_LOCK:
+        if word in _G_CACHE:
+            return _G_CACHE[word]
+    r = requests.get(GOOGLE_INPUT_URL, timeout=6, params={
+        "text": word, "itc": GOOGLE_INPUT_ITC, "num": 6, "cp": 0, "cs": 1, "ie": "utf-8", "oe": "utf-8", "app": "demopage"})
+    r.raise_for_status()
+    data = r.json()
+    result = tuple(c for c in data[1][0][1] if isinstance(c, str)) if data and data[0] == "SUCCESS" else ()
+    with _G_LOCK:
+        if len(_G_CACHE) > 5000:
+            _G_CACHE.clear()
+        _G_CACHE[word] = result
+    return result
+
+
+def google_suggest_many(words):
+    """{word: tuple of candidates} for all words (looked up in parallel), plus True if any lookup failed."""
+    def one(w):
+        try:
+            return w, _google_fetch(w)
+        except Exception:                      # offline, blocked, rate limit, format change ...
+            return w, None
+    found, failed = {}, False
+    if words:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for w, res in ex.map(one, words):
+                if res is None:
+                    failed = True
+                else:
+                    found[w] = res
+    return found, failed
+
+
+def tokenize_for_chooser(text):
+    """Splits typed text into ('word' | 'lit' | 'num' | 'space' | 'punct', text). {curly} segments are literal."""
+    toks = []
+    for m in _WORD_TOKEN_RX.finditer(text):
+        t = m.group(0)
+        if t.startswith("{"):
+            toks.append(("lit", t[1:-1] if t.endswith("}") else t[1:]))
+        elif t[0].isascii() and t[0].isalpha():
+            toks.append(("word", t))
+        elif t.isspace():
+            toks.append(("space", t))
+        elif t.isdigit():
+            toks.append(("num", t))
+        else:
+            toks.append(("punct", t))
+    return toks
+
+
+def word_candidates(word, google=()):
+    """Dropdown options for one word: Google's suggestions first, then our phonetic conversion, then the word as typed."""
+    options = []
+    for c in list(google or ()) + [to_bengali(word, danda=False), word]:
+        if c and c not in options:
+            options.append(c)
+    return options
+
+
+def assemble_chosen(toks, picks, digits=False, danda=True):
+    """Joins the chosen Bengali words with the original spaces, numbers, punctuation and {literal} text."""
+    out = []
+    for i, (kind, t) in enumerate(toks):
+        if kind == "word":
+            out.append(picks.get(i) or to_bengali(t, digits=digits, danda=False))
+        elif kind == "num":
+            out.append(t.translate(DIGITS) if digits else t)
+        elif kind == "punct" and t == "." and danda \
+                and (i + 1 >= len(toks) or toks[i + 1][0] == "space") \
+                and not (i > 0 and toks[i - 1][1][-1:].isdigit()):
+            out.append("।")
+        else:
+            out.append(t)
+    return "".join(out)
+
+
+def _forget_choices():
+    ss.pop("bn_pref", None)
+    for k in [k for k in ss.keys() if str(k).startswith("bnw_")]:
+        del ss[k]
+
+
+def word_chooser(src, digits=False, danda=True, use_google=True):
+    """Draws one dropdown per typed word and returns the Bengali text built from the teacher's choices."""
+    toks = tokenize_for_chooser(src)
+    words = [(i, t) for i, (k, t) in enumerate(toks) if k == "word"][:BN_MAX_CHOOSER_WORDS]
+    google, failed = {}, False
+    if use_google and words:
+        lookups = sorted({t.lower() for _, t in words if re.fullmatch(r"[A-Za-z]+", t)})
+        with st.spinner(tr("Fetching Bengali suggestions…")):
+            google, failed = google_suggest_many(lookups)
+    if failed:
+        st.warning(tr("Google suggestions could not be reached - showing our own conversion and the typed word only."))
+    if len([1 for k, _ in toks if k == "word"]) > len(words):
+        st.info(trf("Only the first {0} words get a chooser; the rest use our own conversion.", BN_MAX_CHOOSER_WORDS))
+    pref = ss.setdefault("bn_pref", {})            # remembers the choice made for a typed word during this session
+    picks = {}
+    if words:
+        st.markdown(tr("**Choose the Bengali word for each typed word** (the first option is selected by default):"))
+    for row in range(0, len(words), 3):
+        cols = st.columns(3)
+        for col, (i, t) in zip(cols, words[row:row + 3]):
+            opts = word_candidates(t, google.get(t.lower(), ()))
+            idx = opts.index(pref[t]) if pref.get(t) in opts else 0
+            with col:
+                choice = st.selectbox(t, opts, index=idx, key=f"bnw_{i}_{t}")
+            picks[i] = choice
+            pref[t] = choice
+    if words:
+        st.button(tr("🧹 Forget remembered choices"), key="bn_forget", on_click=_forget_choices)
+    return assemble_chosen(toks, picks, digits=digits, danda=danda)
 
 
 # ---------------------------------------------------------------------------- the helper panel
@@ -5688,9 +4631,11 @@ def render_bengali_helper(targets):
             c1, c2 = st.columns(2)
             digits = c1.checkbox(tr("Write numbers in Bengali digits (০১২৩…)"), key="bn_digits")
             danda = c2.checkbox(tr("Turn a full stop into । "), value=True, key="bn_danda")
-            result = to_bengali(src, digits=digits, danda=danda) if src.strip() else ""
+            use_google = st.checkbox(tr("Suggest Bengali words from Google (the typed words are sent to Google over the internet)"),
+                                     value=True, key="bn_use_google")
+            result = word_chooser(src, digits=digits, danda=danda, use_google=use_google) if src.strip() else ""
             st.markdown(tr("**Bengali result** (press the copy icon, or use the button below):"))
-            st.code(result or " ", language=None, wrap_lines=True) if hasattr(st, "code") else None
+            st.code(result or " ", language=None, wrap_lines=True)
             _use_buttons("bnp", result, targets)
             with st.expander(tr("📋 Typing guide")):
                 st.markdown(CHEAT_SHEET)
@@ -5713,331 +4658,16 @@ def render_bengali_helper(targets):
                 _use_buttons("bnt", ss["bn_translated"], targets)
 
 
-# ---------------------------------------------------------------------------- math / formula helper (free: KaTeX built into Streamlit)
-MATH_TEMPLATES = [
-    ("Fraction", r"\frac{a}{b}"), ("Power (superscript)", r"x^{2}"), ("Subscript", r"x_{1}"), ("Square root", r"\sqrt{x}"),
-    ("nth root", r"\sqrt[n]{x}"), ("Integral", r"\int_{0}^{\pi} \sin\theta \, d\theta"),
-    ("Sum", r"\sum_{n=1}^{\infty} \frac{1}{n^{2}}"), ("Limit", r"\lim_{x \to 0} \frac{\sin x}{x}"),
-    ("Derivative", r"\frac{dy}{dx}"), ("Partial derivative", r"\frac{\partial f}{\partial x}"),
-    ("Vector", r"\vec{F} = m\vec{a}"), ("Dot and cross product", r"\vec{A}\cdot\vec{B}, \; \vec{A}\times\vec{B}"),
-    ("Greek letters", r"\alpha \; \beta \; \gamma \; \theta \; \lambda \; \mu \; \pi \; \sigma \; \omega \; \Delta \; \Omega"),
-    ("Signs", r"\leq \; \geq \; \neq \; \approx \; \pm \; \infty \; \rightarrow"),
-    ("Degree and units", r"30^{\circ}\mathrm{C}, \; 5\,\mathrm{m/s^{2}}"),
-    ("Matrix", r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}"), ("Chemical formula", r"\mathrm{H_{2}SO_{4}}"),
-]
-
-
-def render_math_helper(targets):
-    """Pick a template or type LaTeX; see it drawn instantly; add it to a field of the question form as $...$."""
-    with st.expander(tr("🧮 Math & formula helper — type formulas and see them instantly (free)")):
-        st.caption(tr("Write a formula between dollar signs, for example $\\frac{a}{b}$. Students then see a proper fraction. "
-                      "Choose a template below, change it, and press Add."))
-        names = [n for n, _ in MATH_TEMPLATES]
-        idx = st.selectbox(tr("Template"), range(len(names)), key=f"mh_tpl_{lang()}", format_func=lambda i: tr(names[i]))
-        formula = st.text_input(tr("Formula (LaTeX)"), value=MATH_TEMPLATES[idx][1], key=f"mh_formula_{idx}")
-        if formula.strip():
-            st.markdown(tr("**Preview:**"))
-            st.latex(formula)
-        _use_buttons("mh", f"${formula.strip()}$" if formula.strip() else "", targets)
-
-
-# ======================================================================
-# VIEWS/QIMPORT — Question import from PDF / scanned pages.
-# ======================================================================
-SCALE = 1.7                  # picture sharpness (1.0 = 72 dpi)
-MAX_PAGES = 40
-MARKER = re.compile(r"\s*(?:Q\.?\s*)?(\d{1,3})\s*[.)](?!\d)(?:\s|$)", re.I)
-PICTURE_TEXT = "See the question picture below."
-
-
-# ------------------------------------------------------------------------------------------ text mode helpers
-def split_numbered(text):
-    """Split extracted text into questions. A line starts a new question only if its number follows the previous one,
-    so a fraction denominator like '2.' at the start of a line can no longer be mistaken for question 2."""
-    blocks, cur, expect = [], None, None
-    for line in text.splitlines():
-        m = re.match(r"\s*(?:Q\.?\s*)?(\d{1,3})\s*[.)]\s+(\S.*)", line)
-        if m and (expect is None or expect <= int(m.group(1)) <= expect + 2):
-            if cur:
-                blocks.append(cur)
-            cur = {"n": m.group(1), "text": m.group(2)}
-            expect = int(m.group(1)) + 1
-        elif cur is not None:
-            cur["text"] += "\n" + line
-    if cur:
-        blocks.append(cur)
-    return [{"n": b["n"], "text": b["text"].strip()} for b in blocks if b["text"].strip()]
-
-
-def garble_score(text):
-    """How many characters look like broken maths (symbols, private-use glyphs, unreadable font codes)."""
-    return len(re.findall(r"\(cid:\d+\)|\ufffd|[\u2190-\u21ff\u2200-\u22ff\u0370-\u03ff\u2070-\u209f\u00b2\u00b3\u00b9\ue000-\uf8ff]", text))
-
-
-# ------------------------------------------------------------------------------------------ picture mode
-class _Pages:
-    """Pages of a PDF (or one picture) rendered one at a time, so a long paper never fills the memory."""
-
-    def __init__(self, data, is_pdf):
-        self.is_pdf, self.cache = is_pdf, {}
-        if is_pdf:
-            import pypdfium2 as pdfium
-            self.pdf = pdfium.PdfDocument(data)
-            self.n = min(len(self.pdf), MAX_PAGES)
-        else:
-            from PIL import Image
-            self.img = Image.open(io.BytesIO(data)).convert("RGB")
-            self.n = 1
-
-    def image(self, i):
-        if i not in self.cache:
-            if len(self.cache) >= 3:
-                self.cache.pop(next(iter(self.cache)))
-            self.cache[i] = self.pdf[i].render(scale=SCALE).to_pil().convert("RGB") if self.is_pdf else self.img
-        return self.cache[i]
-
-    def height(self, i):
-        return round(self.pdf[i].get_height() * SCALE) if self.is_pdf else self.img.height
-
-
-def _accept(last, number):
-    return number <= 5 if last is None else last < number <= last + 3
-
-
-def _pdf_text_markers(data):
-    """Question numbers found from the PDF's own text positions: [(page, top_px, number)]."""
-    from pypdf import PdfReader
-    out, last = [], None
-    for pi, page in enumerate(PdfReader(io.BytesIO(data)).pages[:MAX_PAGES]):
-        box = page.mediabox
-        W, H, x0, y0 = float(box.width), float(box.height), float(box.left), float(box.bottom)
-        found = []
-
-        def visit(text, cm, tm, font_dict, font_size, _f=found, _x0=x0, _y0=y0, _w=W):
-            m = MARKER.match(text)
-            if not m:
-                return
-            x = cm[4] + tm[4] * cm[0] + tm[5] * cm[2] - _x0
-            y = cm[5] + tm[4] * cm[1] + tm[5] * cm[3] - _y0
-            if x <= 0.30 * _w:
-                _f.append((y, int(m.group(1)), font_size or 11))
-        page.extract_text(visitor_text=visit)
-        for y, num, fs in sorted(found, key=lambda t: -t[0]):
-            if _accept(last, num):
-                out.append((pi, max(0.0, H - y - fs * 0.95) * SCALE, num))
-                last = num
-    return out
-
-
-def _ocr_markers(pages):
-    """Same, for scanned pages: Tesseract finds the numbers at the left margin."""
-    import platform
-    import pytesseract
-    from pytesseract import Output
-    if platform.system() == "Windows":
-        pytesseract.pytesseract.tesseract_cmd = r"C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
-    out, last = [], None
-    for pi in range(pages.n):
-        img = pages.image(pi)
-        d = pytesseract.image_to_data(img, output_type=Output.DICT)
-        for text, left, top in sorted(zip(d["text"], d["left"], d["top"]), key=lambda t: t[2]):
-            m = re.fullmatch(r"(?:Q\.?)?(\d{1,3})[.)]", text.strip())
-            if m and left <= 0.30 * img.width and _accept(last, int(m.group(1))):
-                out.append((pi, float(top), int(m.group(1))))
-                last = int(m.group(1))
-    return out
-
-
-def _gap_start(img, y, window=140):
-    """A clean horizontal cut just above a question number: the middle of the widest white band above it, so symbols that
-    stick out above the line (limits of a sum, fraction bars...) stay with their own question."""
-    import numpy as np
-    y = int(min(max(y, 0), img.height - 1))
-    if y <= 1:
-        return 0
-    lo = max(0, y - window)
-    ink = (np.asarray(img.crop((0, lo, img.width, y + 1)).convert("L")) < 215).sum(axis=1)
-    rows = np.where(ink == 0)[0]
-    if rows.size == 0:
-        return max(0, y - 14)
-    runs = np.split(rows, np.where(np.diff(rows) != 1)[0] + 1)
-    run = max(runs, key=lambda r: (len(r), r[0]))          # the widest white band belongs between two questions
-    return lo + int((run[0] + run[-1]) // 2)
-
-
-def _autocrop(img, pad=14):
-    from PIL import Image, ImageChops
-    diff = ImageChops.difference(img, Image.new("RGB", img.size, (255, 255, 255))).convert("L").point(lambda p: 255 if p > 18 else 0)
-    box = diff.getbbox()
-    if not box:
-        return None
-    l, t, r, b = box
-    return img.crop((max(0, l - pad), max(0, t - pad), min(img.width, r + pad), min(img.height, b + pad)))
-
-
-def import_pictures(data, filename):
-    """Returns (items, note): items = [{"n": number, "png": bytes}], note = 'page' when numbering was not found."""
-    from PIL import Image
-    pages = _Pages(data, filename.lower().endswith(".pdf"))
-    markers, note = [], ""
-    try:
-        markers = _pdf_text_markers(data) if pages.is_pdf else []
-    except Exception:
-        markers = []
-    if not markers:
-        try:
-            markers = _ocr_markers(pages)
-        except Exception:                       # Tesseract not installed: fall back to one picture per page
-            markers = []
-    if not markers:
-        markers, note = [(i, 0.0, i + 1) for i in range(pages.n)], "page"
-    starts = [_gap_start(pages.image(p), y) for p, y, _ in markers]
-    items = []
-    for idx, (p, y, num) in enumerate(markers):
-        nxt, top, parts = (markers[idx + 1] if idx + 1 < len(markers) else None), starts[idx], []
-        if nxt and nxt[0] == p:
-            parts.append((p, top, max(top + 5, starts[idx + 1])))
-        else:
-            parts.append((p, top, pages.height(p)))
-            if nxt:
-                parts += [(pp, 0, pages.height(pp)) for pp in range(p + 1, nxt[0])]
-                if nxt[1] > 0.15 * pages.height(nxt[0]):          # a thin strip on top is just a page header
-                    parts.append((nxt[0], 0, max(5, starts[idx + 1])))
-        strips = [pages.image(pp).crop((0, int(a), pages.image(pp).width, int(min(b, pages.height(pp))))) for pp, a, b in parts if b > a]
-        if not strips:
-            continue
-        canvas = Image.new("RGB", (max(s.width for s in strips), sum(s.height for s in strips)), (255, 255, 255))
-        yy = 0
-        for s in strips:
-            canvas.paste(s, (0, yy))
-            yy += s.height
-        canvas = _autocrop(canvas)
-        if canvas is None or canvas.height < 30:
-            continue
-        buf = io.BytesIO()
-        canvas.save(buf, format="PNG", optimize=True)
-        items.append({"n": num, "png": buf.getvalue()})
-    return items, note
-
-
-def to_png(data):
-    """Any uploaded picture -> clean PNG bytes (None if it is not a readable image)."""
-    try:
-        from PIL import Image
-        img = Image.open(io.BytesIO(data)).convert("RGB")
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=True)
-        return buf.getvalue()
-    except Exception:
-        return None
-
-
-# ------------------------------------------------------------------------------------------ the page section
-def _import_pictures(store, up, marks, qtype):
-    if up is not None and st.button(tr("🔎 Find the questions"), type="primary", **STRETCH):
-        with st.spinner(tr("Cutting the questions out of the paper…")):
-            try:
-                items, note = import_pictures(up.getvalue(), up.name)
-            except Exception as e:  # noqa: BLE001
-                st.error(trf("Import error: {0}", e))
-                return
-        for k in [k for k in ss if k.startswith(("pic_inc_", "pic_no_"))]:
-            del ss[k]
-        ss["pic_items"] = {"name": up.name, "items": items, "note": note}
-    found = ss.get("pic_items")
-    if not found:
-        return
-    items = found["items"]
-    if not items:
-        st.error(tr("No questions could be found in this file."))
-        return
-    st.success(trf("Found {0} question(s) in {1}. Untick any you do not want and check the numbers.", len(items), found["name"]))
-    if found["note"] == "page":
-        st.info(tr("Question numbers were not detected, so each page became one question."))
-    for i, it in enumerate(items):
-        a, b = st.columns([1, 5])
-        a.checkbox(tr("Include"), value=True, key=f"pic_inc_{i}")
-        a.text_input(tr("Question No."), value=str(it["n"]), key=f"pic_no_{i}")
-        b.image(it["png"])
-    if st.button(tr("💾 Save the selected questions"), type="primary", key="pic_save", **STRETCH):
-        added = 0
-        for i, it in enumerate(items):
-            if not ss.get(f"pic_inc_{i}", True):
-                continue
-            store.add_question({"number": store.free_number((ss.get(f"pic_no_{i}") or str(it["n"])).strip()), "identifier": "",
-                                "type": qtype, "question": PICTURE_TEXT, "image": store.save_qimage(it["png"]), "options": [],
-                                "answer": "Faculty review guideline.", "max_marks": float(marks)})
-            added += 1
-        ss.pop("pic_items", None)
-        ss["form_success"] = f"Imported {added} questions ({marks:.1f} marks each) — review their numbers and marks below."
-        st.rerun()
-
-
-def _import_text(store, up, marks, qtype):
-    try:
-        import pypdf
-        import pytesseract
-        import platform
-        from pdf2image import convert_from_bytes
-        from PIL import Image
-    except ImportError as e:
-        st.error(trf("Importer needs extra packages: {0}. See requirements.txt.", e))
-        return
-    if up is None:
-        return
-    if platform.system() == "Windows":
-        pytesseract.pytesseract.tesseract_cmd = r"C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
-    data = up.getvalue()
-    if up.name.lower().endswith(".pdf"):                 # early warning, before anything is saved
-        try:
-            sample = "".join((p.extract_text() or "") for p in pypdf.PdfReader(io.BytesIO(data)).pages[:3])
-            if garble_score(sample) >= 3:
-                st.warning(tr("⚠️ This PDF seems to contain formulas or special symbols. As text they will break — "
-                              "please choose **As pictures** above."))
-        except Exception:
-            pass
-    if not st.button(tr("🚀 Process & Import Questions"), **STRETCH):
-        return
-    with st.spinner(tr("Extracting and structuring text…")):
-        try:
-            text = ""
-            if up.name.lower().endswith(".pdf"):
-                for page in pypdf.PdfReader(io.BytesIO(data)).pages:
-                    text += (page.extract_text() or "") + "\n"
-                if not text.strip():
-                    text = "\n".join(pytesseract.image_to_string(img) for img in convert_from_bytes(data))
-            else:
-                text = pytesseract.image_to_string(Image.open(io.BytesIO(data)))
-            if not text.strip():
-                st.error(tr("OCR could not extract readable text."))
-                return
-            blocks = split_numbered(text) or [{"n": None, "text": text.strip()}]
-            for b in blocks:
-                store.add_question({"number": store.free_number(b["n"]), "identifier": "", "type": qtype, "question": b["text"],
-                                    "options": [], "answer": "Faculty review guideline.", "max_marks": float(marks)})
-            ss["form_success"] = f"Imported {len(blocks)} questions ({marks:.1f} marks each) — review their numbers and marks below."
-            if garble_score(text) >= 3:
-                ss["form_warn"] = "Some formulas may have been read incorrectly. Check each question, or re-import this paper As pictures."
-            st.rerun()
-        except Exception as e:  # noqa: BLE001
-            st.error(trf("Import error: {0}", e))
-
-
-def render_import_section(store):
-    st.markdown(tr("#### 📄 Smart PDF / Scanned Image Importer"))
-    st.info(tr("Papers with formulas, fractions or diagrams cannot be turned into clean text by any free tool. "
-               "Choose **As pictures**: each question is cut out of the paper exactly as it looks, so no formula can break. "
-               "(You can still type a text version of any question afterwards.)"))
-    up = st.file_uploader(tr("Upload Question Paper"), type=DOC_EXTS, key="import_file")
-    mode = st.radio(tr("How should the questions be imported?"), ["pictures", "text"], horizontal=True, key=f"imp_mode_{lang()}",
-                    format_func=lambda m: tr("🖼️ As pictures (best for formulas and diagrams)") if m == "pictures" else tr("📝 As text (plain questions only)"))
-    c1, c2 = st.columns(2)
-    marks = c1.number_input(tr("Marks per imported question"), 0.5, 100.0, 5.0, 0.5, format="%.1f")
-    qtype = c2.selectbox(tr("Import as type"), ["long", "short", "code"], format_func=lambda c: tr(QUESTION_TYPES[c]))
-    if mode == "pictures":
-        _import_pictures(store, up, marks, qtype)
+def _bengali_helper_panel():
+    """Builds the list of 'Add New Question' fields the helper may fill, matching the question type chosen below."""
+    ver = ss.setdefault("new_q_ver", 0)
+    qtype = ss.get(f"ntype_{ver}_{lang()}", "mcq")
+    targets = {f"nprompt_{ver}": "Question Prompt", f"nid_{ver}": "Identifier / Topic tag (optional)"}
+    if qtype == "mcq":
+        targets.update({f"oa_{ver}": "Option A", f"ob_{ver}": "Option B", f"oc_{ver}": "Option C", f"od_{ver}": "Option D"})
     else:
-        _import_text(store, up, marks, qtype)
+        targets[f"nans_{ver}"] = "Reference solution / marking rubric" if qtype == "code" else "Model answer / evaluation guidelines"
+    render_bengali_helper(targets)
 
 
 # ======================================================================
@@ -6046,23 +4676,27 @@ def render_import_section(store):
 def _flash():
     if "form_success" in ss:
         st.success(tr(ss.pop("form_success")))
-    if "form_warn" in ss:
-        st.warning(tr(ss.pop("form_warn")))
+
+
+def _math_input_help():
+    st.caption(
+        "Mathematical notation is supported using LaTeX. Examples: "
+        r"`$x^2$`, `$\frac{a}{b}$`, `$\sqrt{x}$`, `$\int_0^1 f(x)\,dx$`, "
+        r"`$\alpha+\beta$`. Use `$$ ... $$` for a centred display equation. "
+        "The same notation is rendered for students and in question previews."
+    )
+
+
+def _math_preview(label, value, key):
+    if value and value.strip():
+        with st.expander(label, expanded=False):
+            st.markdown(value, help=None)
 
 
 def _add_section(store):
     st.markdown(tr("#### ➕ Add New Question"))
     ver = ss.setdefault("new_q_ver", 0)
     k = lambda name: f"{name}_{ver}"
-
-    cur_type = ss.get(k("ntype") + "_" + lang(), "mcq")
-    targets = {k("nprompt"): "Question prompt"}
-    if cur_type == "mcq":
-        targets.update({k("oa"): "Option A", k("ob"): "Option B", k("oc"): "Option C", k("od"): "Option D"})
-    else:
-        targets[k("nans")] = "Model answer / evaluation guidelines"
-    render_bengali_helper(targets)
-    render_math_helper(targets)
 
     qtype = st.selectbox(tr("Question Type"), list(QUESTION_TYPES), key=k("ntype") + "_" + lang(),
                          format_func=lambda c: tr(QUESTION_TYPES[c]))
@@ -6071,17 +4705,33 @@ def _add_section(store):
     number = c1.text_input(tr("Question No."), value=store.free_number(), key=k("nnum"),
                            help=tr("Printed on the paper and report card, e.g. 1, 2a, Q3"))
     identifier = c2.text_input(tr("Identifier / Topic tag (optional)"), placeholder=tr("e.g. Unit 2 – Kinematics · CO3"), key=k("nid"))
-    marks = c3.number_input(tr("Max Marks"), min_value=0.5, max_value=100.0, step=0.5, format="%.1f",
-                            value=DEFAULT_MARKS[qtype], key=k(f"nmarks_{qtype}"))
+    marks = c3.number_input(tr("Max Marks"), min_value=0.5, max_value=100.0, step=0.5,
+                            value=DEFAULT_MARKS[qtype], key=k(f"nmarks_{qtype}"), format="%.1f")
 
-    prompt = st.text_area(tr("Question Prompt"), placeholder=tr("Enter question text…"), key=k("nprompt"))
-    pic = st.file_uploader(tr("Question picture (optional) — for formulas, graphs or diagrams"), type=["png", "jpg", "jpeg"], key=k("npic"))
+    _math_input_help()
+    prompt = st.text_area(tr("Question Prompt"), placeholder=tr("Enter question text…"), key=k("nprompt"),
+                          height=160, help="Enter ordinary text and LaTeX math in the same field.")
+    math_expr = st.text_area(
+        "Mathematical expression / equation (LaTeX)",
+        placeholder=r"Examples: \frac{a}{b}    x^2+y^2=z^2    \int_0^1 f(x)\,dx",
+        key=k("nmath"), height=90,
+        help="Enter LaTeX here; it will be added as a display equation below the question text."
+    )
+    combined_prompt = prompt.strip()
+    if math_expr.strip():
+        expr = math_expr.strip()
+        if not (expr.startswith("$$") or expr.startswith(r"\[") or expr.startswith(r"\(") or expr.startswith("$")):
+            expr = "$$\n" + expr + "\n$$"
+        combined_prompt = (combined_prompt + "\n\n" + expr).strip()
+    _math_preview("Preview question / mathematical notation", combined_prompt, k("nprompt"))
     options, answer = [], ""
     if qtype == "mcq":
         a, b = st.columns(2)
         raw = [a.text_input(tr("Option A"), key=k("oa")), b.text_input(tr("Option B"), key=k("ob")),
                a.text_input(tr("Option C"), key=k("oc")), b.text_input(tr("Option D"), key=k("od"))]
         options = [o.strip() for o in raw if o.strip()]
+        for i, option in enumerate(options):
+            _math_preview(f"Option {i + 1} preview", option, f"{k('optpreview')}_{i}")
         if options:
             answer = st.selectbox(tr("Correct Option"), options, key=k("ocorrect"))
         else:
@@ -6090,14 +4740,11 @@ def _add_section(store):
         answer = st.text_area(tr("Reference solution / marking rubric"), key=k("nans"),
                               placeholder=tr("Expected logic, test cases, rubric…"))
     else:
-        answer = st.text_area(tr("Model answer / evaluation guidelines"), key=k("nans"))
+        answer = st.text_area(tr("Model answer / evaluation guidelines"), key=k("nans"), height=120)
 
     if st.button(tr("💾 Save Question to Bank"), type="primary", **STRETCH):
-        png = to_png(pic.getvalue()) if pic is not None else None
-        if not prompt.strip() and png is None:
+        if not combined_prompt:
             st.error(tr("Question prompt cannot be empty."))
-        elif pic is not None and png is None:
-            st.error(tr("That picture could not be read. Please upload a PNG or JPG."))
         elif not number.strip():
             st.error(tr("Please give the question a number / identifier."))
         elif store.number_exists(number):
@@ -6107,11 +4754,10 @@ def _add_section(store):
         else:
             store.add_question({
                 "number": number.strip(), "identifier": identifier.strip(), "type": qtype,
-                "question": prompt.strip() or PICTURE_TEXT, "options": options if qtype == "mcq" else [],
+                "question": combined_prompt, "options": options if qtype == "mcq" else [],
                 "answer": answer.strip(), "max_marks": float(marks),
-                "image": store.save_qimage(png) if png else "",
             })
-            ss["form_success"] = f"Saved Question {number.strip()} ({marks:.1f} marks)."
+            ss["form_success"] = f"Saved Question {number.strip()} ({marks:g} marks)."
             ss["new_q_ver"] = ver + 1
             st.rerun()
 
@@ -6128,7 +4774,7 @@ def _bank_overview(store):
     c3.metric(tr("MCQs"), sum(q["type"] == "mcq" for q in qs))
     df = pd.DataFrame([{
         "No.": q["number"], "Identifier": q["identifier"], "Type": q["type"].upper(),
-        "Marks": f"{q['max_marks']:.1f}", "Question": q["question"][:90] + ("…" if len(q["question"]) > 90 else ""),
+        "Marks": q["max_marks"], "Question": q["question"][:90] + ("…" if len(q["question"]) > 90 else ""),
     } for q in qs])
     show_df(df)
     return qs
@@ -6139,7 +4785,6 @@ def _edit_section(store, qs):
         return
     st.markdown(tr("#### ✏️ Modify or Remove a Question"))
     st.caption(tr("Edits never change submissions already made — each submission keeps its own copy of the paper."))
-    st.caption(tr("💡 To write in Bengali, use the 🔤 Bengali writing helper above, copy the result and paste it here."))
     labels = {f"Q{q['number']} · {q['question'][:50]}…": q["id"] for q in qs}
     sel = st.selectbox(tr("Select question"), list(labels), key="edit_sel")
     q = next(x for x in qs if x["id"] == labels[sel])
@@ -6147,12 +4792,9 @@ def _edit_section(store, qs):
         c1, c2, c3 = st.columns([1, 2, 1])
         number = c1.text_input(tr("Question No."), value=q["number"])
         identifier = c2.text_input(tr("Identifier / Topic"), value=q["identifier"])
-        marks = c3.number_input(tr("Max Marks"), min_value=0.5, max_value=100.0, step=0.5, format="%.1f", value=float(q["max_marks"]))
-        prompt = st.text_area(tr("Prompt"), value=q["question"])
-        if q.get("image"):
-            show_question_image(store, q)
-        new_pic = st.file_uploader(tr("Add or replace the question picture (optional)"), type=["png", "jpg", "jpeg"], key=f"edit_pic_{q['id']}")
-        drop_pic = st.checkbox(tr("Remove the current picture"), key=f"edit_droppic_{q['id']}") if q.get("image") else False
+        marks = c3.number_input(tr("Max Marks"), min_value=0.5, max_value=100.0, step=0.5, value=float(q["max_marks"]), format="%.1f")
+        st.caption("LaTeX mathematics is supported: use `$x^2$`, `\\frac{a}{b}`, `\\sqrt{x}`, `\\int`, `\\alpha`, or `$$ ... $$` for display equations.")
+        prompt = st.text_area(tr("Prompt"), value=q["question"], height=160)
         opts_text = None
         if q["type"] == "mcq":
             opts_text = st.text_area(tr("Options (one per line)"), value="\n".join(q["options"]))
@@ -6164,11 +4806,7 @@ def _edit_section(store, qs):
 
     if upd:
         options = [o.strip() for o in opts_text.splitlines() if o.strip()] if opts_text is not None else q["options"]
-        png = to_png(new_pic.getvalue()) if new_pic is not None else None
-        has_pic = bool(png) or (bool(q.get("image")) and not drop_pic)
-        if new_pic is not None and png is None:
-            st.error(tr("That picture could not be read. Please upload a PNG or JPG."))
-        elif (not prompt.strip() and not has_pic) or not number.strip():
+        if not prompt.strip() or not number.strip():
             st.error(tr("Number and prompt are required."))
         elif store.number_exists(number, exclude_id=q["id"]):
             st.error(tr("That question number is already used."))
@@ -6179,11 +4817,7 @@ def _edit_section(store, qs):
             for x in data:
                 if x["id"] == q["id"]:
                     x.update(number=number.strip(), identifier=identifier.strip(), max_marks=float(marks),
-                             question=prompt.strip() or PICTURE_TEXT, answer=answer.strip(), options=options)
-                    if png:
-                        x["image"] = store.save_qimage(png)
-                    elif drop_pic:
-                        x["image"] = ""
+                             question=prompt.strip(), answer=answer.strip(), options=options)
             store.save_questions(data)
             ss["form_success"] = f"Updated Question {number.strip()}."
             st.rerun()
@@ -6196,16 +4830,222 @@ def _edit_section(store, qs):
             st.warning(tr("Tick **Confirm deletion** first."))
 
 
+def _normalise_ocr_math(text):
+    """Conservative OCR clean-up: retain text while repairing common OCR math glyphs."""
+    replacements = {
+        "\u2212": "-", "\u2013": "-", "\u2014": "-", "\u00d7": r"\\times ",
+        "\u00f7": r"\\div ", "\u2264": r"\\leq ", "\u2265": r"\\geq ",
+        "\u2260": r"\\ne ", "\u03c0": r"\\pi ", "\u03b1": r"\\alpha ",
+        "\u03b2": r"\\beta ", "\u03b8": r"\\theta ", "\u221e": r"\\infty ",
+        "\u221a": r"\\sqrt{}", "\u222b": r"\\int ",
+        "\u222b": r"\\int ", "\u2202": r"\\partial ",
+    }
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    # Tesseract commonly reads superscript digits as ordinary digits after a variable.
+    # Apply only to common single-letter mathematical variables.
+    text = re.sub(r"\b([A-Za-z])\s*([²³])", lambda m: m.group(1) + "^" + ("2" if m.group(2) == "²" else "3"), text)
+    return text
+
+
+def _ocr_image(image, pytesseract):
+    """Upscale and enhance a scanned page before OCR."""
+    from PIL import ImageOps, ImageEnhance, ImageFilter
+    image = ImageOps.exif_transpose(image).convert("L")
+    image = ImageOps.autocontrast(image)
+    if image.width < 2200:
+        scale = min(3.0, 2200 / max(1, image.width))
+        image = image.resize((int(image.width * scale), int(image.height * scale)))
+    image = ImageEnhance.Contrast(image).enhance(1.6)
+    image = image.filter(ImageFilter.SHARPEN)
+    # Preserve layout/newlines: they are used to identify numbered questions and subparts.
+    return pytesseract.image_to_string(image, config="--oem 3 --psm 6")
+
+
+def _extract_question_paper(data, filename):
+    """Extract selectable PDF text when available; otherwise OCR each rendered page."""
+    import pytesseract
+    from PIL import Image
+    from io import BytesIO
+
+    pages = []
+    if filename.lower().endswith(".pdf"):
+        # PyMuPDF renders scanned PDFs without requiring a separately installed Poppler binary.
+        try:
+            import fitz
+            pdf = fitz.open(stream=data, filetype="pdf")
+            for page in pdf:
+                native = (page.get_text("text") or "").strip()
+                # A scanned page can contain a tiny header/footer text layer but no questions.
+                if len(re.sub(r"\s", "", native)) >= 35:
+                    pages.append(native)
+                else:
+                    pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), alpha=False)
+                    image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                    pages.append(_ocr_image(image, pytesseract))
+            return "\n\n".join(pages)
+        except ImportError:
+            pass
+
+        # Portable fallback for installations using pdf2image + Poppler.
+        try:
+            from pdf2image import convert_from_bytes
+            return "\n\n".join(_ocr_image(img, pytesseract) for img in convert_from_bytes(data, dpi=300))
+        except Exception as exc:
+            raise RuntimeError(
+                "PDF rendering requires PyMuPDF (recommended: add `pymupdf` to requirements.txt) "
+                "or pdf2image with Poppler installed."
+            ) from exc
+    else:
+        image = Image.open(BytesIO(data))
+        return _ocr_image(image, pytesseract)
+
+
+def _split_ocr_questions(text):
+    """Split numbered questions and (a)/(b) subquestions while keeping equation lines."""
+    text = _normalise_ocr_math(text.replace("\r", "\n"))
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    items, parent, active_no, active_lines = [], None, None, []
+
+    def flush():
+        nonlocal active_no, active_lines
+        body = "\n".join(active_lines).strip()
+        body = re.sub(r"\s+(?:\d+\s*\+\s*\d+)\s*$", "", body).strip()
+        if active_no is not None and body:
+            items.append((active_no, body))
+        active_no, active_lines = None, []
+
+    for line in lines:
+        main = re.match(r"^(\d{1,3}|II|IH|Il|Hl|HI|H1|I{1,3})\s*[.)]\s*(.*)$", line, re.I)
+        if main:
+            flush()
+            raw_parent = main.group(1).upper()
+            parent = {"I": "1", "II": "2", "III": "3", "IH": "11", "IL": "11", "HL": "11", "HI": "11", "H1": "11"}.get(raw_parent, raw_parent)
+            rest = main.group(2).strip()
+            inline_sub = re.match(r"^\(?([a-h])\)\s*(.*)$", rest, re.I)
+            if inline_sub:
+                active_no = f"{parent}({inline_sub.group(1).lower()})"
+                if inline_sub.group(2):
+                    active_lines.append(inline_sub.group(2))
+            else:
+                active_no = parent
+                if rest:
+                    active_lines.append(rest)
+            continue
+
+        sub = re.match(r"^\(?([a-h])\)\s*(.*)$", line, re.I)
+        if sub and parent is not None:
+            flush()
+            active_no = f"{parent}({sub.group(1).lower()})"
+            if sub.group(2):
+                active_lines.append(sub.group(2))
+            continue
+
+        if active_no is not None:
+            active_lines.append(line)
+    flush()
+    return [(n, q.strip()) for n, q in items if q.strip()]
+
+
+def _import_section(store):
+    st.markdown(tr("#### 📄 Smart PDF / Scanned Image Importer"))
+    st.caption(
+        "Upload a text-based or scanned PDF, JPG or JPEG. Scanned pages are rendered at high resolution "
+        "and OCR-processed. Mathematical OCR is not perfectly reliable, so you can correct the extracted "
+        "LaTeX/text before importing."
+    )
+    up = st.file_uploader(tr("Upload Question Paper"), type=["pdf", "png", "jpg", "jpeg"], key="import_file")
+    c1, c2 = st.columns(2)
+    default_marks = c1.number_input(tr("Marks per imported question"), 0.5, 100.0, 5.0, 0.5)
+    itype = c2.selectbox(tr("Import as type"), ["long", "short", "code"], format_func=lambda c: tr(QUESTION_TYPES[c]))
+    if up is None:
+        return
+
+    if st.button(tr("🚀 Process & Import Questions"), **STRETCH):
+        try:
+            with st.spinner(tr("Extracting and structuring text…")):
+                extracted = _extract_question_paper(up.getvalue(), up.name)
+            if not extracted.strip():
+                st.error(tr("OCR could not extract readable text."))
+                return
+            ss.pop("import_review_text", None)
+            ss.pop("import_preview_items", None)
+            ss["import_extracted_text"] = extracted
+            ss["import_extracted_name"] = up.name
+            ss["import_extracted_type"] = itype
+            ss["import_extracted_marks"] = float(default_marks)
+        except ImportError as e:
+            st.error(trf("Importer needs extra packages: {0}. See requirements.txt.", e))
+            return
+        except Exception as e:
+            st.error(trf("Import error: {0}", e))
+            return
+
+    extracted = ss.get("import_extracted_text")
+    if not extracted:
+        return
+
+    st.markdown("**Review and correct the extracted text before creating questions.**")
+    st.caption(
+        r"Use LaTeX for unclear formulae, for example `$\sin^2 x$`, `$\frac{x^3}{3!}$`, "
+        r"`$\frac{ds}{dt}=e^{-t}$`, `$\begin{bmatrix}1&2\\3&4\end{bmatrix}$`."
+    )
+    reviewed = st.text_area(
+        "Extracted question paper text (editable)",
+        value=extracted,
+        height=360,
+        key="import_review_text",
+    )
+    if st.button("Preview questions detected", key="preview_import_questions"):
+        parsed = _split_ocr_questions(reviewed)
+        ss["import_preview_items"] = parsed
+    parsed = ss.get("import_preview_items", [])
+    if parsed:
+        st.write(f"Detected **{len(parsed)}** question/subquestion(s).")
+        for qno, body in parsed:
+            with st.expander(f"Question {qno}", expanded=False):
+                st.markdown(body)
+    if st.button("Import reviewed questions into Question Bank", type="primary", key="confirm_import_questions"):
+        parsed = _split_ocr_questions(reviewed)
+        if not parsed:
+            st.warning("No numbered questions were detected. Add question numbers (e.g. 8. or 8(a)) and preview again.")
+            return
+        added, skipped = 0, []
+        for qno, body in parsed:
+            number = qno
+            if store.number_exists(number):
+                skipped.append(number)
+                continue
+            store.add_question({
+                "number": number, "identifier": "Imported — review mathematical notation",
+                "type": ss.get("import_extracted_type", itype),
+                "question": body, "options": [],
+                "answer": "Faculty review required. Verify mathematical symbols and notation against the original paper.",
+                "max_marks": float(ss.get("import_extracted_marks", default_marks)),
+            })
+            added += 1
+        ss.pop("import_extracted_text", None)
+        ss.pop("import_preview_items", None)
+        ss.pop("import_review_text", None)
+        ss["form_success"] = (
+            f"Imported {added} question(s). Check every formula against the original scan before publishing."
+            + (f" Skipped duplicate numbers: {', '.join(skipped)}." if skipped else "")
+        )
+        st.rerun()
+
+
 def render_creator(store):
     banner(tr("✍️ Question Creator Studio"), trf("{0} — numbering, weightage, editing and import", store.dept))
     _flash()
+    _bengali_helper_panel()
     _add_section(store)
     st.markdown("---")
     qs = _bank_overview(store)
     st.markdown("---")
     _edit_section(store, qs)
     st.markdown("---")
-    render_import_section(store)
+    _import_section(store)
 
 
 # ======================================================================
@@ -6344,7 +5184,6 @@ def render_evaluation(store, user):
         with st.expander(trf("Q{0} · {1:.1f} marks · {2}", q["number"], q["max_marks"], q["type"].upper())
                          + (f" · {q['identifier']}" if q.get("identifier") else ""), expanded=True):
             st.markdown(f"**{q['question']}**")
-            show_question_image(store, q)
             _answer_block(store, sub, q)
             if q["type"] == "mcq":
                 st.caption(trf("Auto-awarded: {0:.1f} / {1:.1f}", sub['marks'].get(qid, 0), q['max_marks']))
@@ -6352,7 +5191,7 @@ def render_evaluation(store, user):
                 st.markdown(trf("**Awarded:** {0:.1f} / {1:.1f}  \n**Remark:** {2}", sub['marks'].get(qid, 0), q['max_marks'], sub.get('remarks', {}).get(qid) or '—'))
             else:
                 a, b = st.columns([1, 3])
-                a.number_input(trf("Marks (max {0:.1f})", q['max_marks']), 0.0, float(q["max_marks"]), step=0.5, format="%.1f",
+                a.number_input(trf("Marks (max {0:.1f})", q['max_marks']), 0.0, float(q["max_marks"]), step=0.5,
                                value=min(float(sub["marks"].get(qid, 0.0)), float(q["max_marks"])),
                                key=f"mark_{sid}_{qid}")
                 b.text_input(tr("Faculty remark"), value=sub.get("remarks", {}).get(qid, ""),
@@ -6393,6 +5232,463 @@ def _report_download(store, sub):
         st.error(tr("Install reportlab to generate PDFs: pip install reportlab"))
 
 
+
+# ======================================================================
+# VIEWS/LIBRARY — Departmental library: catalogue, circulation, fines.
+# ======================================================================
+def render_library(store, user):
+    banner(tr("📖 Department Library"), tr("Catalogue, issue & return, fines and library reports for this department"))
+    can_edit = bool(user and can_manage(user, store.dept))
+    settings = store.library_settings()
+    currency = settings.get("currency") or "₹"
+
+    if can_edit:
+        tabs = st.tabs([
+            tr("📚 Catalogue"),
+            tr("➕ Add / Accession"),
+            tr("🔄 Issue & Return"),
+            tr("💰 Fines"),
+            tr("📊 Library Reports"),
+            tr("⚙️ Library Settings"),
+        ])
+        with tabs[0]:
+            _lib_catalogue_view(store, can_edit=True)
+        with tabs[1]:
+            _lib_accession(store, user)
+        with tabs[2]:
+            _lib_circulation(store, user, settings)
+        with tabs[3]:
+            _lib_fines(store, settings, currency)
+        with tabs[4]:
+            _lib_reports(store, settings, currency)
+        with tabs[5]:
+            _lib_settings(store, settings)
+    else:
+        st.info(tr("Browse the departmental catalogue. Faculty manage issue, return and fines."))
+        t1, t2 = st.tabs([tr("📚 Catalogue"), tr("My Loans")])
+        with t1:
+            _lib_catalogue_view(store, can_edit=False)
+        with t2:
+            _lib_student_loans(store)
+
+
+def _lib_catalogue_view(store, can_edit=False):
+    books = store.library_catalogue()
+    if not books:
+        st.info(tr("No books in the catalogue yet."))
+        return
+    q = st.text_input(tr("Search catalogue"), placeholder=tr("Title / Author / Accession / ISBN"), key="lib_search")
+    cats = [tr("All categories")] + sorted({b.get("category") or "General" for b in books})
+    c1, c2, c3 = st.columns(3)
+    cat = c1.selectbox(tr("Category"), cats, key="lib_cat")
+    avail_only = c2.checkbox(tr("Available only"), key="lib_avail")
+    show_wd = c3.checkbox(tr("Show withdrawn"), key="lib_wd") if can_edit else False
+
+    def match(b):
+        if not show_wd and b.get("status") == "withdrawn":
+            return False
+        if avail_only and int(b.get("copies_available") or 0) < 1:
+            return False
+        if cat != tr("All categories") and (b.get("category") or "General") != cat:
+            if (b.get("category") or "General") not in (cat, tr(cat) if isinstance(cat, str) else cat):
+                return False
+        if q:
+            blob = " ".join(str(b.get(k) or "") for k in
+                            ("title", "author", "accession_no", "isbn", "publisher")).lower()
+            if q.strip().lower() not in blob:
+                return False
+        return True
+
+    rows = []
+    for b in books:
+        if not match(b):
+            continue
+        rows.append({
+            "ID": b.get("id"),
+            tr("Accession No."): b.get("accession_no"),
+            tr("Title"): b.get("title"),
+            tr("Author"): b.get("author"),
+            tr("Category"): b.get("category"),
+            tr("Copies"): f"{b.get('copies_available', 0)} / {b.get('copies_total', 0)}",
+            tr("Location"): b.get("location") or "—",
+            tr("Status"): tr(b.get("status") or "available"),
+        })
+    if not rows:
+        st.info(tr("No books in the catalogue yet."))
+        return
+    df = pd.DataFrame(rows)
+    st.dataframe(df.drop(columns=["ID"], errors="ignore"), hide_index=True, use_container_width=True)
+
+    st.download_button(
+        tr("Download catalogue (CSV)"),
+        pd.DataFrame(books).to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"{store.slug}_library_catalogue.csv",
+        mime="text/csv",
+        key="lib_cat_dl",
+    )
+
+    if can_edit and books:
+        st.markdown("---")
+        st.markdown(tr("Edit book"))
+        options = {f"{b.get('accession_no')} — {b.get('title')}": b.get("id") for b in books}
+        sel = st.selectbox(tr("Select book"), list(options), key="lib_edit_sel")
+        bid = options[sel]
+        book = next(b for b in books if b.get("id") == bid)
+        with st.form(f"lib_edit_{bid}"):
+            t = st.text_input(tr("Title"), value=book.get("title") or "")
+            a = st.text_input(tr("Author"), value=book.get("author") or "")
+            pub = st.text_input(tr("Publisher"), value=book.get("publisher") or "")
+            yr = st.text_input(tr("Year"), value=book.get("year") or "")
+            isbn = st.text_input(tr("ISBN"), value=book.get("isbn") or "")
+            cat_e = st.selectbox(
+                tr("Category"), LIBRARY_CATEGORIES,
+                index=LIBRARY_CATEGORIES.index(book.get("category"))
+                if book.get("category") in LIBRARY_CATEGORIES else 0,
+            )
+            copies = st.number_input(tr("Number of copies"), min_value=1, value=int(book.get("copies_total") or 1))
+            loc = st.text_input(tr("Shelf / Location"), value=book.get("location") or "")
+            if st.form_submit_button(tr("💾 Save Progress"), type="primary"):
+                store.update_book(bid, {
+                    "title": t, "author": a, "publisher": pub, "year": yr, "isbn": isbn,
+                    "category": cat_e, "copies_total": copies, "location": loc,
+                })
+                st.success(tr("Book updated."))
+                st.rerun()
+        if book.get("status") != "withdrawn":
+            if st.button(tr("Withdraw book"), key=f"lib_wd_{bid}"):
+                store.withdraw_book(bid)
+                st.success(tr("Book withdrawn from circulation."))
+                st.rerun()
+
+
+def _lib_accession(store, user):
+    st.markdown(tr("Add book to catalogue"))
+    with st.form("lib_add_book"):
+        c1, c2 = st.columns(2)
+        acc = c1.text_input(tr("Accession number (leave blank to auto-generate)"))
+        title = c2.text_input(tr("Title") + " *")
+        author = c1.text_input(tr("Author"))
+        pub = c2.text_input(tr("Publisher"))
+        year = c1.text_input(tr("Year"))
+        isbn = c2.text_input(tr("ISBN"))
+        cat = c1.selectbox(tr("Category"), LIBRARY_CATEGORIES)
+        copies = c2.number_input(tr("Number of copies"), min_value=1, value=1)
+        loc = st.text_input(tr("Shelf / Location"))
+        if st.form_submit_button(tr("➕ Add / Accession"), type="primary"):
+            rec, err = store.add_book({
+                "accession_no": acc, "title": title, "author": author, "publisher": pub,
+                "year": year, "isbn": isbn, "category": cat, "copies_total": copies, "location": loc,
+            }, user_name=user.get("username") if user else "")
+            if err:
+                st.error(tr(err))
+            else:
+                st.success(tr("Book added successfully.") + f" ({rec.get('accession_no')})")
+                audit("library_book_added", user["username"] if user else "-", f"{store.dept}/{rec.get('accession_no')}")
+                st.rerun()
+
+    st.markdown("---")
+    st.markdown(tr("Import books from CSV"))
+    st.caption(tr("CSV columns: accession_no (optional), title, author, publisher, year, isbn, category, copies, location"))
+    up = st.file_uploader("CSV", type=["csv"], key="lib_csv")
+    if up is not None:
+        try:
+            df = pd.read_csv(up)
+            df.columns = [str(c).strip().lower() for c in df.columns]
+            added = skipped = 0
+            for _, row in df.iterrows():
+                title = str(row.get("title") or "").strip()
+                if not title:
+                    skipped += 1
+                    continue
+                copies = 1
+                try:
+                    copies = max(1, int(float(row.get("copies") or 1)))
+                except (TypeError, ValueError):
+                    pass
+                rec, err = store.add_book({
+                    "accession_no": str(row.get("accession_no") or "").strip(),
+                    "title": title,
+                    "author": str(row.get("author") or "").strip(),
+                    "publisher": str(row.get("publisher") or "").strip(),
+                    "year": str(row.get("year") or "").strip(),
+                    "isbn": str(row.get("isbn") or "").strip(),
+                    "category": str(row.get("category") or "General").strip() or "General",
+                    "copies_total": copies,
+                    "location": str(row.get("location") or "").strip(),
+                }, user_name=user.get("username") if user else "")
+                if err:
+                    skipped += 1
+                else:
+                    added += 1
+            st.success(trf("Books imported: {0} added, {1} skipped (duplicates or invalid).", added, skipped))
+            if added:
+                audit("library_csv_import", user["username"] if user else "-", f"{store.dept}/{added}")
+                st.rerun()
+        except Exception as e:
+            st.error(str(e))
+
+
+def _lib_circulation(store, user, settings):
+    books = [b for b in store.library_catalogue()
+             if b.get("status") != "withdrawn" and int(b.get("copies_available") or 0) > 0]
+    st.markdown(tr("Issue a book"))
+    with st.form("lib_issue"):
+        labels = {}
+        if books:
+            labels = {f"{b.get('accession_no')} — {b.get('title')} ({b.get('copies_available')} avail.)": b.get("id")
+                      for b in books}
+            book_label = st.selectbox(tr("Select book (available only)"), list(labels))
+        else:
+            st.warning(tr("No available copies of this book."))
+            book_label = None
+        mtype_labels = [tr("Student (from roster)"), tr("Faculty / Staff"), tr("Other member")]
+        mtype = st.selectbox(tr("Member type"), mtype_labels)
+        mt = "student"
+        if mtype == tr("Faculty / Staff"):
+            mt = "faculty"
+        elif mtype == tr("Other member"):
+            mt = "other"
+
+        roster = store.roster()
+        if mt == "student" and roster:
+            opts = {f"{v.get('roll')} — {v.get('name')}": k for k, v in roster.items()}
+            pick = st.selectbox(tr("Roll number"), list(opts))
+            member_id = roster[opts[pick]]["roll"]
+            member_name = roster[opts[pick]]["name"]
+        else:
+            member_id = st.text_input(tr("Member ID / Username") if mt != "student" else tr("Roll number"))
+            member_name = st.text_input(tr("Member name"))
+        due_days = st.number_input(tr("Loan period (days)"), min_value=1, value=int(settings.get("loan_days") or 14))
+        notes = st.text_input(tr("Notes"))
+        if st.form_submit_button(tr("Issue book"), type="primary"):
+            if not books or not book_label:
+                st.error(tr("No available copies of this book."))
+            elif not str(member_id or "").strip():
+                st.error("Member required.")
+            else:
+                bid = labels[book_label]
+                issue, err = store.issue_book(
+                    bid, mt, member_id, member_name,
+                    issued_by=user.get("username") if user else "",
+                    notes=notes, due_days=int(due_days),
+                )
+                if err:
+                    st.error(tr(err))
+                else:
+                    st.success(trf("Book issued successfully. Due: {0}", issue["due_at"][:10]))
+                    audit("library_issue", user["username"] if user else "-", f"{store.dept}/{issue['accession_no']}")
+                    st.rerun()
+
+    st.markdown("---")
+    st.markdown(tr("Active loans"))
+    issues = [i for i in store.library_issues() if i.get("status") == "issued"]
+    if not issues:
+        st.info(tr("No active loans."))
+        return
+    for i in issues:
+        i["_fine_now"] = store._fine_for_issue(i, settings)
+        due = parse_dt(i.get("due_at"))
+        i["_overdue"] = bool(due and now() > due)
+
+    issues_sorted = sorted(issues, key=lambda x: x.get("due_at") or "")
+    for iss in issues_sorted:
+        overdue_tag = " ⚠️" if iss.get("_overdue") else ""
+        with st.expander(
+            f"{iss.get('accession_no')} — {iss.get('title')} → {iss.get('member_name')} ({iss.get('member_id')})"
+            f" · due {str(iss.get('due_at') or '')[:10]}{overdue_tag}"
+        ):
+            c1, c2, c3 = st.columns(3)
+            c1.write(f"**{tr('Issued on')}:** {str(iss.get('issued_at') or '')[:16]}")
+            c2.write(f"**{tr('Due on')}:** {str(iss.get('due_at') or '')[:10]}")
+            c3.write(f"**{tr('Fine amount')}:** {settings.get('currency', '₹')}{iss.get('_fine_now', 0):.2f}")
+            if iss.get("notes"):
+                st.caption(f"{tr('Notes')}: {iss['notes']}")
+            b1, b2, b3 = st.columns(3)
+            if b1.button(tr("Return"), key=f"ret_{iss['id']}"):
+                out, err = store.return_book(iss["id"], mark_lost=False)
+                if err:
+                    st.error(tr(err))
+                else:
+                    fine = float(out.get("fine_amount") or 0)
+                    if fine > 0:
+                        st.warning(trf("Returned. Fine due: {0} {1}", settings.get("currency", "₹"), f"{fine:.2f}"))
+                    else:
+                        st.success(tr("Returned with no fine."))
+                    audit("library_return", user["username"] if user else "-", f"{store.dept}/{iss.get('accession_no')}")
+                    st.rerun()
+            if b2.button(tr("Renew"), key=f"ren_{iss['id']}"):
+                out, err = store.renew_book(iss["id"])
+                if err:
+                    st.error(tr(err))
+                else:
+                    st.success(trf("Renewed. New due date: {0}", str(out.get("due_at") or "")[:10]))
+                    audit("library_renew", user["username"] if user else "-", f"{store.dept}/{iss.get('accession_no')}")
+                    st.rerun()
+            if b3.button(tr("Mark lost"), key=f"lost_{iss['id']}"):
+                out, err = store.return_book(iss["id"], mark_lost=True)
+                if err:
+                    st.error(tr(err))
+                else:
+                    st.warning(tr("Book marked as lost. Full replacement fine may apply."))
+                    audit("library_lost", user["username"] if user else "-", f"{store.dept}/{iss.get('accession_no')}")
+                    st.rerun()
+
+
+def _lib_fines(store, settings, currency):
+    issues = store.library_issues()
+    rows = []
+    for i in issues:
+        if i.get("status") == "issued":
+            fine = store._fine_for_issue(i, settings)
+        else:
+            fine = float(i.get("fine_amount") or 0)
+        paid = float(i.get("fine_paid") or 0)
+        outstanding = max(0.0, fine - paid)
+        if outstanding <= 0 and i.get("status") != "issued":
+            continue
+        if fine <= 0 and i.get("status") == "issued":
+            continue
+        rows.append({"issue": i, "fine": fine, "paid": paid, "outstanding": outstanding})
+
+    st.markdown(tr("Outstanding fines"))
+    if not rows:
+        st.success(tr("No outstanding fines."))
+    else:
+        for r in rows:
+            i = r["issue"]
+            label = (f"{i.get('accession_no')} — {i.get('member_name')} ({i.get('member_id')}) · "
+                     f"{currency}{r['outstanding']:.2f} ({tr(i.get('status') or '')})")
+            with st.expander(label):
+                st.write(f"**{tr('Fine amount')}:** {currency}{r['fine']:.2f} · "
+                         f"**{tr('Amount paid')}:** {currency}{r['paid']:.2f}")
+                amt = st.number_input(tr("Amount paid"), min_value=0.0, value=float(r["outstanding"]),
+                                      step=1.0, key=f"pay_{i['id']}")
+                if st.button(tr("Record fine payment"), key=f"paybtn_{i['id']}"):
+                    store.pay_fine(i["id"], amt)
+                    st.success(tr("Payment recorded."))
+                    st.rerun()
+
+    st.markdown("---")
+    st.markdown(tr("Overdue loans"))
+    overdue = []
+    for i in issues:
+        if i.get("status") != "issued":
+            continue
+        due = parse_dt(i.get("due_at"))
+        if due and now() > due:
+            days = (now().date() - due.date()).days
+            overdue.append({
+                tr("Accession No."): i.get("accession_no"),
+                tr("Title"): i.get("title"),
+                tr("Issued to"): f"{i.get('member_name')} ({i.get('member_id')})",
+                tr("Due on"): str(i.get("due_at") or "")[:10],
+                tr("Days overdue"): days,
+                tr("Fine amount"): f"{currency}{store._fine_for_issue(i, settings):.2f}",
+            })
+    if overdue:
+        st.dataframe(pd.DataFrame(overdue), hide_index=True, use_container_width=True)
+    else:
+        st.info(tr("No outstanding fines."))
+
+
+def _lib_reports(store, settings, currency):
+    from collections import Counter
+    books = store.library_catalogue()
+    issues = store.library_issues()
+    active = [i for i in issues if i.get("status") == "issued"]
+    overdue = [i for i in active if parse_dt(i.get("due_at")) and now() > parse_dt(i.get("due_at"))]
+    collected = sum(float(i.get("fine_paid") or 0) for i in issues)
+    outstanding = 0.0
+    for i in issues:
+        fine = store._fine_for_issue(i, settings) if i.get("status") == "issued" else float(i.get("fine_amount") or 0)
+        outstanding += max(0.0, fine - float(i.get("fine_paid") or 0))
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric(tr("Titles"), len(books))
+    c2.metric(tr("Total books"), sum(int(b.get("copies_total") or 0) for b in books))
+    c3.metric(tr("Copies on loan"), len(active))
+    c4.metric(tr("Overdue count"), len(overdue))
+    c5.metric(tr("Fines collected"), f"{currency}{collected:.2f}")
+    st.metric(tr("Fines outstanding"), f"{currency}{outstanding:.2f}")
+
+    cnt = Counter(i.get("title") or i.get("accession_no") for i in issues)
+    if cnt:
+        st.markdown(tr("Most issued titles"))
+        top = pd.DataFrame(cnt.most_common(10), columns=[tr("Title"), "Issues"])
+        st.bar_chart(top.set_index(tr("Title")))
+
+    st.markdown(tr("Recent issues"))
+    recent = sorted(issues, key=lambda x: x.get("issued_at") or "", reverse=True)[:30]
+    if recent:
+        df = pd.DataFrame([{
+            tr("Accession No."): i.get("accession_no"),
+            tr("Title"): i.get("title"),
+            tr("Issued to"): i.get("member_name"),
+            tr("Issued on"): str(i.get("issued_at") or "")[:16],
+            tr("Due on"): str(i.get("due_at") or "")[:10],
+            tr("Status"): tr(i.get("status") or ""),
+            tr("Fine amount"): float(i.get("fine_amount") or 0),
+        } for i in recent])
+        st.dataframe(df, hide_index=True, use_container_width=True)
+
+    if issues:
+        st.download_button(
+            tr("Download circulation log (CSV)"),
+            pd.DataFrame(issues).to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"{store.slug}_library_circulation.csv",
+            mime="text/csv",
+            key="lib_circ_dl",
+        )
+
+
+def _lib_settings(store, settings):
+    with st.form("lib_settings"):
+        loan_days = st.number_input(tr("Loan period (days)"), min_value=1, max_value=365,
+                                    value=int(settings.get("loan_days") or 14))
+        max_books = st.number_input(tr("Max books per member"), min_value=1, max_value=20,
+                                    value=int(settings.get("max_books_per_member") or 3))
+        fine = st.number_input(tr("Fine per day (₹)"), min_value=0.0, value=float(settings.get("fine_per_day") or 2.0),
+                               step=0.5)
+        renew = st.number_input(tr("Renewal limit"), min_value=0, max_value=10,
+                                value=int(settings.get("renewal_limit") or 1))
+        prefix = st.text_input(tr("Accession number prefix"),
+                               value=settings.get("accession_prefix") or "")
+        if st.form_submit_button(tr("💾 Save Progress"), type="primary"):
+            store.save_library_settings({
+                "loan_days": int(loan_days),
+                "max_books_per_member": int(max_books),
+                "fine_per_day": float(fine),
+                "renewal_limit": int(renew),
+                "currency": settings.get("currency") or "₹",
+                "accession_prefix": prefix.strip(),
+            })
+            st.success(tr("Settings saved."))
+            st.rerun()
+
+
+def _lib_student_loans(store):
+    stu = current_student(store.dept)
+    if not stu:
+        st.info(tr("Student loans (sign in with roll + PIN to see yours)"))
+        return
+    loans = store.member_active_loans("student", stu.get("roll") or "")
+    if not loans:
+        loans = store.member_active_loans("student", norm_roll(stu.get("roll") or ""))
+    if not loans:
+        st.success(tr("You have no books on loan."))
+        return
+    settings = store.library_settings()
+    currency = settings.get("currency") or "₹"
+    for i in loans:
+        fine = store._fine_for_issue(i, settings)
+        due = str(i.get("due_at") or "")[:10]
+        st.markdown(
+            f"**{i.get('title')}** (`{i.get('accession_no')}`)  \n"
+            f"{tr('Issued on')}: {str(i.get('issued_at') or '')[:16]} · {tr('Due on')}: {due}  \n"
+            f"{tr('Fine amount')}: {currency}{fine:.2f}"
+        )
+
+
 # ======================================================================
 # VIEWS/ANALYTICS — Performance analytics dashboard (finalised evaluations only).
 # ======================================================================
@@ -6407,7 +5703,7 @@ def _results_frame(subs):
         t = totals(s)
         rows.append({
             "Submission": s["submission_id"], "Roll": s["roll_no"], "Student": s["student_name"],
-            "Marks": round(t["obtained"], 1), "Max": round(t["max"], 1), "Percent": round(t["percent"], 1), "Grade": t["grade"],
+            "Marks": t["obtained"], "Max": t["max"], "Percent": t["percent"], "Grade": t["grade"],
             "Result": "PASS" if t["passed"] else "FAIL", "Date": s["timestamp"][:10], "Test": s.get("test_title") or "—",
         })
     return pd.DataFrame(rows)
@@ -6559,12 +5855,12 @@ if "flash" in st.session_state:
 def allowed_pages():
     pages = [P_HOME, P_FAQ, P_REVIEWS]
     if dept:
-        pages += [P_TAKE, P_MATERIALS, P_LIBRARY, P_CARD]
+        pages += [P_TAKE, P_MATERIALS, P_CARD, P_LIBRARY]
     if user is None:
         pages.append(P_LOGIN)
     else:
         if can_manage(user, dept):
-            pages += [P_CREATOR, P_TESTS, P_ROSTER, P_UPLOAD, P_LIBDESK, P_LIBSTOCK, P_EVAL, P_ANALYTICS]
+            pages += [P_CREATOR, P_TESTS, P_ROSTER, P_UPLOAD, P_EVAL, P_ANALYTICS]
         if is_admin(user):
             pages.append(P_ADMIN)
         pages.append(P_ACCOUNT)
@@ -6643,12 +5939,6 @@ try:
             render_assessment(store)
         elif page == P_MATERIALS:
             render_study_materials(store)
-        elif page == P_LIBRARY:
-            render_library(LibraryStore(dept))
-        elif page == P_LIBDESK:
-            render_library_desk(LibraryStore(dept), user)
-        elif page == P_LIBSTOCK:
-            render_library_stock(LibraryStore(dept), user)
         elif page == P_UPLOAD:
             render_materials_manager(store, user)
         elif page == P_TESTS:
@@ -6663,6 +5953,8 @@ try:
             render_evaluation(store, user)
         elif page == P_ANALYTICS:
             render_analytics(store, user)
+        elif page == P_LIBRARY:
+            render_library(store, user)
 except StorageError as e:
     st.error(trf("💾 Storage problem: {0}", e))
     st.info(tr("Check the Supabase keys in Secrets and the setup SQL (Admin Console → Storage & Backup → Test connection)."))

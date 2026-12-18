@@ -12,5 +12,6 @@ pix2text
 boto3
 qrcode[pil]
 uharfbuzz
-
+bcrypt
+psycopg2-binary
 

@@ -36,6 +36,8 @@ ROT_STEP, ROT_GRACE = 30, 1   # QR code changes every 30 s; accepted for 30-60 s
 SUBMIT_SEC = 120              # after a valid scan, time allowed to type roll number and PIN
 MAX_FAILS, LOCK_MIN, PIN_LEN = 5, 10, 4
 TIME_SLOTS = ["09:00 - 11:00", "11:00 - 13:00", "14:00 - 16:00", "16:00 - 18:00"]
+THEORY_SLOTS = ["09:00 - 09:50", "10:00 - 10:50", "11:00 - 11:50", "12:00 - 12:50",
+                "14:00 - 14:50", "15:00 - 15:50", "16:00 - 16:50"]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
@@ -115,6 +117,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS attendance_device_once ON attendance(session_i
 ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS reason TEXT DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS portal_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS users_portal_key ON users(portal_key) WHERE portal_key IS NOT NULL;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'lab';
+CREATE INDEX IF NOT EXISTS sessions_kind ON sessions(dept_id, kind, status);
 """
 
 
@@ -303,7 +307,7 @@ def _slug(t):
 
 def session_record(sid):
     s = q("SELECT s.id, s.start_ts, s.closed_ts, s.topic, s.batch, s.window_min, s.slot_date, s.slot, "
-          "s.late_after_min, s.auto_closed, "
+          "s.late_after_min, s.auto_closed, s.kind, "
           "d.name AS department, c.code AS course_code, c.title AS course_title, u.name AS teacher "
           "FROM sessions s JOIN departments d ON d.id=s.dept_id JOIN courses c ON c.id=s.course_id "
           "JOIN users u ON u.id=s.teacher_id WHERE s.id=?", (sid,))[0]
@@ -433,6 +437,16 @@ def dept_batches(dept_id):
     names |= {r["batch"] for r in q("SELECT DISTINCT batch FROM students WHERE dept_id=? AND batch<>''",
                                     (dept_id,))}
     return sorted(names, key=str.lower)
+
+
+def course_roster(dept_id, course, cols="id, roll, name, batch"):
+    """Whole class of a theory course: students of the course's programme and semester."""
+    prog = (course.get("programme") or "").strip()
+    sem = (course.get("semester") or "").strip()
+    if not prog or not sem:
+        return []
+    return q(f"SELECT {cols} FROM students WHERE dept_id=? AND LOWER(programme)=LOWER(?) "
+             "AND LOWER(semester)=LOWER(?) ORDER BY roll", (dept_id, prog, sem))
 
 
 # ------------------------------------------------------- student logic
@@ -576,7 +590,13 @@ def student_mark(sess, roll, pin, device=""):
         x("INSERT INTO attempts(kind,ref,ts) VALUES('student',?,?)", (s["id"], iso(now())))
         return False, bad
     clear_fails("student", s["id"])
-    if sess["batch"] != "All" and s["batch"].lower() != sess["batch"].lower():
+    if sess.get("kind") == "theory":
+        c = q("SELECT programme, semester FROM courses WHERE id=?", (sess["course_id"],))[0]
+        mine_cls = ((s["programme"] or "").strip().lower(), (s["semester"] or "").strip().lower())
+        this_cls = ((c["programme"] or "").strip().lower(), (c["semester"] or "").strip().lower())
+        if mine_cls != this_cls:
+            return False, "This class is not for your programme and semester."
+    elif sess["batch"] != "All" and s["batch"].lower() != sess["batch"].lower():
         return False, "This session is not for your batch."
     mine = q("SELECT 1 FROM attendance WHERE session_id=? AND student_id=?", (sess["id"], s["id"]))
     if mine:
@@ -610,10 +630,11 @@ def make_qr(url):
 
 # ------------------------------------------------------------ student page
 def student_page(sid, token):
-    st.title("🔬 Lab Attendance")
     rows = q("""SELECT s.*, d.name AS dept, c.code, c.title AS ctitle
                 FROM sessions s JOIN departments d ON d.id=s.dept_id
                 JOIN courses c ON c.id=s.course_id WHERE s.id=?""", (sid,))
+    is_theory = bool(rows) and rows[0].get("kind") == "theory"
+    st.title("📚 Theory Class Attendance" if is_theory else "🔬 Lab Attendance")
     # The QR code is checked when the page opens; the student then has SUBMIT_SEC to submit.
     key = f"scan_{sid}_{token}"
     if rows and key not in st.session_state and rot_valid(rows[0]["token"], token):
@@ -623,8 +644,11 @@ def student_page(sid, token):
                  "currently shown on your teacher's screen.")
         return
     s = rows[0]
-    st.markdown(f"**{s['dept']}** · {s['code']} {s['ctitle']}  \n"
-                f"Experiment: **{s['topic']}** · Batch: {s['batch']}")
+    if is_theory:
+        st.markdown(f"**{s['dept']}**  \nTheory · **{s['code']} {s['ctitle']}** · {s['topic']}")
+    else:
+        st.markdown(f"**{s['dept']}** · {s['code']} {s['ctitle']}  \n"
+                    f"Experiment: **{s['topic']}** · Batch: {s['batch']}")
     if not scan_window_open(s):
         st.warning("Attendance for this session is closed. Please contact your teacher.")
         return
@@ -789,6 +813,64 @@ def page_new_session():
         st.rerun()
 
 
+def page_new_theory():
+    u = st.session_state.user
+    dept = work_dept()
+    if not dept:
+        return
+    st.header("Start a theory class")
+    courses = q("SELECT * FROM courses WHERE dept_id=? ORDER BY code", (dept,))
+    if not courses:
+        st.info("No courses yet. A coordinator can add them under Setup.")
+        return
+    cmap = {c["id"]: f"{c['code']} · {c['title']}" for c in courses}
+    course_id = st.selectbox("Course (theory paper)", list(cmap), format_func=cmap.get, key="th_course")
+    course = next(c for c in courses if c["id"] == course_id)
+    roster = course_roster(dept, course, "id")
+    if roster:
+        st.caption(f"Class: {course['programme']} · Semester {course['semester']} · {len(roster)} students")
+    else:
+        st.warning("This course has no programme and semester, or no students match them. Set them under "
+                   "Setup (courses) and Students before starting a theory class.")
+    topic = st.text_input("Topic / unit taught", key="th_topic")
+    d1, d2 = st.columns(2)
+    sdate = d1.date_input("Class date", date.today(), key="th_date",
+                          min_value=date.today() - timedelta(days=7), max_value=date.today())
+    pick = d2.selectbox("Period", THEORY_SLOTS + ["Custom"], key="th_slot")
+    slot, slot_ok = pick, True
+    if pick == "Custom":
+        t1, t2 = st.columns(2)
+        t_from = t1.time_input("Period starts", dtime(10, 0), key="th_from")
+        t_to = t2.time_input("Period ends", dtime(10, 50), key="th_to")
+        slot = f"{t_from:%H:%M} - {t_to:%H:%M}"
+        slot_ok = t_to > t_from
+    window = st.slider("Students can scan for (minutes)", 5, 50, 10, key="th_window")
+    late_after = st.number_input("Flag entries as late after (minutes from start)", 1, window,
+                                 min(5, window), key="th_late")
+    one_dev = st.checkbox("Allow only one submission per device", value=True, key="th_dev",
+                          help="Stops one phone from marking several students.")
+    st.caption("The class closes automatically when the scan window ends. You can also close it earlier.")
+    if st.button("Start class & show QR", type="primary", key="th_start"):
+        if not topic.strip():
+            st.error("Please enter the topic or unit taught.")
+            return
+        if not roster:
+            st.error("This course has no class roll list (programme and semester).")
+            return
+        if not slot_ok:
+            st.error("The custom period must end after it starts.")
+            return
+        sid = x("INSERT INTO sessions(dept_id,course_id,experiment_id,topic,batch,teacher_id,"
+                "start_ts,window_min,token,slot_date,slot,late_after_min,one_per_device,kind) "
+                "VALUES(?,?,NULL,?,'All',?,?,?,?,?,?,?,?,'theory')",
+                (dept, course_id, topic.strip(), u["id"], iso(now()), window,
+                 secrets.token_urlsafe(8), str(sdate), slot, int(late_after), int(one_dev)))
+        audit(u["id"], "session_start", f"session {sid}; theory; {sdate} {slot}")
+        st.session_state.open_session = sid
+        st.session_state.lab_goto = "Session"
+        st.rerun()
+
+
 @st.fragment(run_every=10)
 def qr_panel(sid, base):
     s = q("SELECT token, status, start_ts, window_min FROM sessions WHERE id=?", (sid,))[0]
@@ -927,7 +1009,7 @@ def page_session():
     flash = st.session_state.pop("flash", None)
     if flash:
         (st.success if flash[0] == "success" else st.warning)(flash[1])
-    sql = ("SELECT s.*, c.code FROM sessions s JOIN courses c ON c.id=s.course_id "
+    sql = ("SELECT s.*, c.code, c.programme, c.semester FROM sessions s JOIN courses c ON c.id=s.course_id "
            "WHERE s.dept_id=?")
     args = [dept]
     if u["role"] == "teacher":
@@ -935,13 +1017,13 @@ def page_session():
         args.append(u["id"])
     rows = q(sql + " ORDER BY s.id DESC LIMIT 40", args)
     if not rows:
-        st.info("No sessions yet. Start one from 'New session'.")
+        st.info("No sessions yet. Start one from 'New session' or 'Theory class'.")
         return
     ids = [r["id"] for r in rows]
     default = st.session_state.get("open_session")
     sid = st.selectbox("Session", ids, index=ids.index(default) if default in ids else 0,
                        format_func=lambda i: next(
-                           f"#{r['id']} · {r.get('slot_date') or r['start_ts'][:10]} "
+                           f"{'📚 ' if r.get('kind') == 'theory' else ''}#{r['id']} · {r.get('slot_date') or r['start_ts'][:10]} "
                            f"{r.get('slot') or r['start_ts'][11:16]} · {r['code']} · {r['topic']} · "
                            f"{r['batch']} · {r['status']}" for r in rows if r["id"] == i))
     s = next(r for r in rows if r["id"] == sid)
@@ -992,12 +1074,16 @@ def page_session():
             st.info(f"Closed at {s['closed_ts']}. Changes now need a reason and are logged.")
 
     live_list(sid)
-    experiment_panel(s, u)
+    if s.get("kind") != "theory":      # theory classes have no experiment-completion panel
+        experiment_panel(s, u)
 
     with st.expander("Manual attendance changes"):
-        sts = q("SELECT id, roll, name FROM students WHERE dept_id=? "
-                + ("" if s["batch"] == "All" else "AND LOWER(batch)=LOWER(?) ") + "ORDER BY roll",
-                (dept,) if s["batch"] == "All" else (dept, s["batch"]))
+        if s.get("kind") == "theory":
+            sts = course_roster(dept, s, "id, roll, name")
+        else:
+            sts = q("SELECT id, roll, name FROM students WHERE dept_id=? "
+                    + ("" if s["batch"] == "All" else "AND LOWER(batch)=LOWER(?) ") + "ORDER BY roll",
+                    (dept,) if s["batch"] == "All" else (dept, s["batch"]))
         present = {r["student_id"] for r in q("SELECT student_id FROM attendance WHERE session_id=?", (sid,))}
         label = {r["id"]: f"{r['roll']} · {r['name']}" for r in sts}
         add = st.multiselect("Mark present", [i for i in label if i not in present], format_func=label.get)
@@ -1109,10 +1195,15 @@ def page_reports():
     if not dept:
         return
     st.header(f"Reports · {dept_name(dept)}")
-    t_att, t_exp, t_dept, t_sem = st.tabs(
-        ["Attendance", "Experiment completion", "Department summary", "Semester report (NAAC)"])
+    t_att, t_thr, t_ovr, t_exp, t_dept, t_sem = st.tabs(
+        ["Lab attendance", "Theory attendance", "Overall (lab + theory)", "Experiment completion",
+         "Department summary", "Semester report (NAAC)"])
     with t_att:
         attendance_report(dept)
+    with t_thr:
+        theory_report(dept)
+    with t_ovr:
+        overall_report(dept)
     with t_exp:
         experiment_report(dept)
     with t_dept:
@@ -1235,7 +1326,7 @@ def pdf_export(key, filename, title, meta, sections, signatories=None):
 
 def calc_attendance(dept, course_ids, batch, d_from, d_to, thr, stu=None):
     """Closed sessions in the range for the given courses (None = all) -> (sessions, students, summary)."""
-    sql = ("SELECT * FROM sessions WHERE dept_id=? AND status='closed' "
+    sql = ("SELECT * FROM sessions WHERE dept_id=? AND status='closed' AND kind='lab' "
            "AND COALESCE(NULLIF(slot_date,''), LEFT(start_ts,10)) BETWEEN ? AND ?")
     args = [dept, str(d_from), str(d_to)]
     if course_ids is not None:
@@ -1344,6 +1435,150 @@ def attendance_report(dept):
                 f"Period: {d_from} to {d_to}  ·  Defaulter threshold: {thr}%  ·  Sessions counted: {len(sess)}"],
                [("Defaulters (below threshold)", dfl), ("By batch", bsum), ("By course", csum),
                 ("Student-wise attendance", sdf)])
+
+
+THEORY_COLS = ["Course", "Roll", "Name", "Programme", "Semester", "Classes held", "Present",
+               "Late arrivals", "Attendance %", "Status"]
+
+
+def calc_theory(dept, course_ids, d_from, d_to, thr):
+    """Closed theory classes in the range -> (sessions, one row per course and student of its class)."""
+    sql = ("SELECT id, course_id FROM sessions WHERE dept_id=? AND kind='theory' AND status='closed' "
+           "AND COALESCE(NULLIF(slot_date,''), LEFT(start_ts,10)) BETWEEN ? AND ?")
+    args = [dept, str(d_from), str(d_to)]
+    if course_ids is not None:
+        if not course_ids:
+            return [], pd.DataFrame(columns=THEORY_COLS)
+        sql += " AND course_id IN (%s)" % ",".join("?" * len(course_ids))
+        args += list(course_ids)
+    sess = q(sql, args)
+    arows = []
+    if sess:
+        arows = q("SELECT session_id, student_id, late FROM attendance WHERE session_id IN (%s)"
+                  % ",".join("?" * len(sess)), [s_["id"] for s_ in sess])
+    marks = {(a_["session_id"], a_["student_id"]): a_["late"] for a_ in arows}
+    held = {}
+    for s_ in sess:
+        held.setdefault(s_["course_id"], []).append(s_["id"])
+    courses = {c["id"]: c for c in q("SELECT * FROM courses WHERE dept_id=?", (dept,))}
+    rows = []
+    for cid, sids in held.items():
+        c = courses[cid]
+        for r in course_roster(dept, c, "id, roll, name, programme, semester"):
+            got = [sid for sid in sids if (sid, r["id"]) in marks]
+            pct = round(100 * len(got) / len(sids), 1)
+            rows.append({"Course": f"{c['code']} · {c['title']}", "Roll": r["roll"], "Name": r["name"],
+                         "Programme": r["programme"], "Semester": r["semester"],
+                         "Classes held": len(sids), "Present": len(got),
+                         "Late arrivals": sum(1 for sid in got if marks[(sid, r["id"])]),
+                         "Attendance %": pct, "Status": "Below threshold" if pct < thr else "OK"})
+    return sess, pd.DataFrame(rows, columns=THEORY_COLS)
+
+
+def theory_course_summary(df, thr):
+    rows = [{"Course": c, "Classes held": int(g["Classes held"].iloc[0]), "Students": len(g),
+             "Avg attendance %": round(float(g["Attendance %"].mean()), 1),
+             "Below threshold": int((g["Status"] == "Below threshold").sum())} for c, g in df.groupby("Course")]
+    return pd.DataFrame(rows, columns=["Course", "Classes held", "Students", "Avg attendance %", "Below threshold"])
+
+
+def theory_student_overall(df, thr):
+    cols = ["Roll", "Name", "Theory held", "Theory present", "Attendance %", "Status"]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    g = df.groupby(["Roll", "Name"], as_index=False).agg(
+        **{"Theory held": ("Classes held", "sum"), "Theory present": ("Present", "sum")})
+    g["Attendance %"] = (100 * g["Theory present"] / g["Theory held"]).round(1)
+    g["Status"] = ["Below threshold" if p < thr else "OK" for p in g["Attendance %"]]
+    return g[cols]
+
+
+def theory_report(dept):
+    courses = q("SELECT * FROM courses WHERE dept_id=? ORDER BY code", (dept,))
+    if not courses:
+        st.info("No courses yet.")
+        return
+    cmap = {c["id"]: f"{c['code']} · {c['title']}" for c in courses}
+    c1, c2, c3, c4 = st.columns(4)
+    choice = c1.selectbox("Course", ["All"] + list(cmap), key="thr_course",
+                          format_func=lambda i: "All theory courses" if i == "All" else cmap[i])
+    d_from = c2.date_input("From", date.today() - timedelta(days=120), key="thr_from")
+    d_to = c3.date_input("To", date.today(), key="thr_to")
+    thr = c4.number_input("Defaulter threshold (%)", 0, 100, 75, key="thr_thr")
+    st.caption("Only closed (submitted) theory classes are counted. The class is the programme and "
+               "semester of each course.")
+    sess, df = calc_theory(dept, None if choice == "All" else [choice], d_from, d_to, thr)
+    if not sess:
+        st.info("No closed theory classes in this range.")
+        return
+    if df.empty:
+        st.info("Classes were held, but no students match the course's programme and semester.")
+        return
+    dfl = df[df["Status"] == "Below threshold"]
+    csum = theory_course_summary(df, thr)
+    sover = theory_student_overall(df, thr)
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Classes counted", len(sess))
+    m2.metric("Students", df["Roll"].nunique())
+    m3.metric("Below threshold", len(dfl))
+    t_crs, t_stu, t_def, t_all = st.tabs(["By course", "By student", "Defaulters", "Student overall"])
+    with t_crs:
+        st.dataframe(csum, hide_index=True)
+    with t_stu:
+        st.dataframe(df, hide_index=True)
+    with t_def:
+        if len(dfl):
+            st.dataframe(dfl, hide_index=True)
+        else:
+            st.success("No student is below the threshold.")
+    with t_all:
+        st.dataframe(sover, hide_index=True)
+    detail = pd.DataFrame(q(
+        'SELECT s.id AS "Class", COALESCE(NULLIF(s.slot_date,\'\'), LEFT(s.start_ts,10)) AS "Date", '
+        's.slot AS "Period", c.code AS "Course", s.topic AS "Topic", st.roll AS "Roll", st.name AS "Name", '
+        'a.method AS "Method", a.ts AS "Time", CASE WHEN a.late=1 THEN \'Yes\' ELSE \'\' END AS "Late" '
+        "FROM attendance a JOIN sessions s ON s.id=a.session_id JOIN courses c ON c.id=s.course_id "
+        "JOIN students st ON st.id=a.student_id WHERE s.id IN (%s) ORDER BY s.start_ts, st.roll"
+        % ",".join("?" * len(sess)), [s_["id"] for s_ in sess]))
+    label = "All theory courses" if choice == "All" else cmap[choice]
+    about = pd.DataFrame({"Item": ["Report", "Department", "Course", "From", "To", "Threshold (%)",
+                                   "Classes counted", "Generated"],
+                          "Value": ["Theory attendance", dept_name(dept), label, str(d_from), str(d_to), thr,
+                                    len(sess), iso(now())]})
+    base = f"theory_attendance_{dept_name(dept)}_{d_from}_{d_to}"
+    st.download_button("Download Excel report",
+                       excel_bytes([("About", about), ("By course", csum), ("By student", df),
+                                    ("Defaulters", dfl), ("Student overall", sover), ("Detail", detail)]),
+                       base + ".xlsx", XLSX, key="thr_xlsx")
+    pdf_export("theory", base + ".pdf", "Theory Attendance Report",
+               [f"Department: {dept_name(dept)}", f"Course: {label}",
+                f"Period: {d_from} to {d_to}  ·  Defaulter threshold: {thr}%  ·  Classes counted: {len(sess)}"],
+               [("Defaulters (below threshold)", dfl), ("By course", csum), ("Student overall", sover),
+                ("Student-wise attendance", df)])
+
+
+def overall_report(dept):
+    c1, c2, c3 = st.columns(3)
+    d_from = c1.date_input("From", date.today() - timedelta(days=120), key="ov_from")
+    d_to = c2.date_input("To", date.today(), key="ov_to")
+    thr = c3.number_input("Defaulter threshold (%)", 0, 100, 75, key="ov_thr")
+    st.caption("Lab sessions and theory classes together: total present out of total held.")
+    lsess, _, lab = calc_attendance(dept, None, "All", d_from, d_to, thr)
+    tsess, th = calc_theory(dept, None, d_from, d_to, thr)
+    if not lsess and not tsess:
+        st.info("No closed sessions in this range.")
+        return
+    lab = lab[["Roll", "Name", "Batch", "Sessions held", "Present"]].rename(
+        columns={"Sessions held": "Lab held", "Present": "Lab present"})
+    tov = theory_student_overall(th, thr)[["Roll", "Theory held", "Theory present"]]
+    m = lab.merge(tov, on="Roll", how="left").fillna({"Theory held": 0, "Theory present": 0})
+    m["Total held"] = m["Lab held"] + m["Theory held"]
+    m["Total present"] = m["Lab present"] + m["Theory present"]
+    m["Attendance %"] = [round(100 * p / h, 1) if h else 0.0 for p, h in zip(m["Total present"], m["Total held"])]
+    m["Status"] = ["Below threshold" if h and p < thr else "OK" for p, h in zip(m["Attendance %"], m["Total held"])]
+    st.dataframe(m, hide_index=True)
+    st.download_button("Download Excel", excel_bytes([("Overall", m)]),
+                       f"overall_attendance_{dept_name(dept)}_{d_from}_{d_to}.xlsx", XLSX, key="ov_xlsx")
 
 
 def department_summary(dept):
@@ -1632,7 +1867,7 @@ def experiment_report(dept):
 def dept_attendance(dept_id, name, d_from, d_to, thr):
     """Per-student attendance for one department over all its closed sessions in a date range."""
     cols = ["Department", "Roll", "Name", "Batch", "Sessions held", "Present", "Attendance %", "Status"]
-    sess = q("SELECT id, batch FROM sessions WHERE dept_id=? AND status='closed' "
+    sess = q("SELECT id, batch FROM sessions WHERE dept_id=? AND status='closed' AND kind='lab' "
              "AND COALESCE(NULLIF(slot_date,''), LEFT(start_ts,10)) BETWEEN ? AND ?",
              (dept_id, str(d_from), str(d_to)))
     stu = q("SELECT id, roll, name, batch FROM students WHERE dept_id=? ORDER BY batch, roll", (dept_id,))
@@ -2128,7 +2363,7 @@ def _portal_sync(portal):
 
 
 def _lab_pages(u):
-    pages = {"New session": page_new_session, "Session": page_session,
+    pages = {"New session": page_new_session, "Theory class": page_new_theory, "Session": page_session,
              "Students": page_students, "Reports": page_reports}
     if u["role"] in ("admin", "coordinator"):
         pages["Setup"] = page_setup
@@ -2195,7 +2430,7 @@ def main():
         st.title("Welcome")
         change_pw_form(forced=True)
         return
-    pages = {"New session": page_new_session, "Session": page_session,
+    pages = {"New session": page_new_session, "Theory class": page_new_theory, "Session": page_session,
              "Students": page_students, "Reports": page_reports}
     if u["role"] in ("admin", "coordinator"):
         pages["Setup"] = page_setup

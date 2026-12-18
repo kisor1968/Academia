@@ -1125,10 +1125,22 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 ATT_COLS = ["Roll", "Name", "Batch", "Sessions held", "Present", "Late arrivals", "Attendance %", "Status"]
 
 
+def _excel_engine():
+    """Return an installed Excel writer engine (openpyxl preferred, xlsxwriter as fallback)."""
+    for eng in ("openpyxl", "xlsxwriter"):
+        try:
+            __import__(eng)
+            return eng
+        except ImportError:
+            continue
+    raise RuntimeError("Excel export needs the 'openpyxl' package: add the line  openpyxl  "
+                       "to requirements.txt and reboot the app.")
+
+
 def excel_bytes(sheets):
     """sheets: list of (sheet name, DataFrame)."""
     buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+    with pd.ExcelWriter(buf, engine=_excel_engine()) as w:
         for name, df in sheets:
             df.to_excel(w, sheet_name=name[:31], index=False)
     return buf.getvalue()
@@ -1711,15 +1723,11 @@ def page_college():
         else:
             st.info("No experiment completions recorded in this period.")
 
-    buf = io.BytesIO()
     about = pd.DataFrame({"Item": ["College report", "From", "To", "Defaulter threshold (%)", "Generated"],
                           "Value": ["All departments", str(d_from), str(d_to), thr, iso(now())]})
-    with pd.ExcelWriter(buf, engine="openpyxl") as w:
-        about.to_excel(w, sheet_name="About", index=False)
-        dsum.to_excel(w, sheet_name="Departments", index=False)
-        allstu.to_excel(w, sheet_name="Students", index=False)
-        edf.to_excel(w, sheet_name="Experiments", index=False)
-    st.download_button("Download all-college report (Excel)", buf.getvalue(),
+    xlsx_data = excel_bytes([("About", about), ("Departments", dsum),
+                             ("Students", allstu), ("Experiments", edf)])
+    st.download_button("Download all-college report (Excel)", xlsx_data,
                        f"college_report_{d_from}_{d_to}.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     pdf_export("college", f"college_report_{d_from}_{d_to}.pdf", "All-College Lab Report",

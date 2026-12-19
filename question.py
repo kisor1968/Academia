@@ -11136,8 +11136,9 @@ def render_lab(user, dept):
 if __name__ == "__main__":
     st.session_state.setdefault("lang", DEFAULT_LANGUAGE)
     apply_theme()
-    # Students scanning the lab-attendance QR land here (?s=<session>&t=<code>): show only that page.
-    if "s" in st.query_params and _lab is not None:
+    # Students scanning the attendance QR (?s=<class>&t=<code>) or opening the class-code link (?lc=<department>)
+    # land here: show only the student attendance page.
+    if ("s" in st.query_params or "lc" in st.query_params) and _lab is not None:
         try:
             _lab.render_student()
         except StorageError as e:

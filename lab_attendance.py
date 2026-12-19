@@ -1,6 +1,7 @@
 """College Lab Attendance & Experiment Tracker
 Departments -> individual teacher login -> rotating-QR student attendance.
-Data tables: Supabase (PostgreSQL).  Records & backups: Backblaze B2.
+Data tables: Supabase (PostgreSQL).  Records, backups & saved reports: their OWN Backblaze B2 bucket
+(secrets section [b2_attendance]; the portal's B2_* secrets are not used or changed by this file).
 Run locally:  streamlit run lab_attendance.py   (needs .streamlit/secrets.toml)
 
 Two ways to use this file (it needs no change to switch):
@@ -305,19 +306,158 @@ TABLES = ["departments", "programmes", "semesters", "batches", "users", "student
 NULL_COLS = {"dept_id", "experiment_id", "closed_ts", "archived_ts", "number", "user_id", "marks", "verified_by"}
 
 
+# The attendance module uses its OWN bucket. First secrets section found wins:
+#   [b2_attendance]  (recommended)   [b2_secondary]   [b2]  (old name, kept so nothing breaks)
+# The portal's flat B2_KEY_ID / B2_APPLICATION_KEY / B2_BUCKET / B2_ENDPOINT secrets are never read here.
+B2_SECTIONS = ("b2_attendance", "b2_secondary", "b2")
+STORAGE_LIMIT_GB = 10      # Backblaze free allowance
+BACKUP_KEEP = 90           # newest daily backups kept (older ones are deleted so the 10 GB is never filled)
+
+
+def b2_config():
+    """dict(section, endpoint, key_id, app_key, bucket, region) or None."""
+    for name in B2_SECTIONS:
+        cfg = secret(name)
+        try:
+            ok = bool(cfg) and all(k in cfg for k in ("endpoint", "key_id", "app_key", "bucket"))
+        except Exception:
+            ok = False
+        if ok:
+            ep = str(cfg["endpoint"]).strip().rstrip("/")
+            if not ep.startswith("http"):
+                ep = "https://" + ep
+            region = str(cfg.get("region", "")).strip() or re.sub(
+                r"^https?://s3\.([^./]+)\.backblazeb2\.com.*$", r"\1", ep)
+            return {"section": name, "endpoint": ep, "key_id": str(cfg["key_id"]).strip(),
+                    "app_key": str(cfg["app_key"]).strip(), "bucket": str(cfg["bucket"]).strip(),
+                    "region": region if "/" not in region else ""}
+    return None
+
+
 @st.cache_resource
 def _b2():
-    cfg = secret("b2")
+    """(boto3 client, bucket name) for the attendance bucket, or None if not configured."""
+    cfg = b2_config()
     if not cfg:
         return None
     import boto3
     from botocore.config import Config
-    client = boto3.client(
-        "s3", endpoint_url=cfg["endpoint"], aws_access_key_id=cfg["key_id"],
-        aws_secret_access_key=cfg["app_key"],
-        config=Config(signature_version="s3v4", retries={"max_attempts": 3},
-                      connect_timeout=10, read_timeout=30))
+    opts = dict(signature_version="s3v4", s3={"addressing_style": "path"},
+                retries={"max_attempts": 3, "mode": "standard"}, connect_timeout=10, read_timeout=60)
+    try:    # newer boto3 adds checksum headers that Backblaze B2 rejects
+        conf = Config(request_checksum_calculation="when_required",
+                      response_checksum_validation="when_required", **opts)
+    except TypeError:
+        conf = Config(**opts)
+    client = boto3.client("s3", endpoint_url=cfg["endpoint"], aws_access_key_id=cfg["key_id"],
+                          aws_secret_access_key=cfg["app_key"], region_name=cfg["region"] or None,
+                          config=conf)
     return client, cfg["bucket"]
+
+
+def b2_explain(e):
+    """A plain-language hint for the common Backblaze errors."""
+    t = str(e)
+    if "InvalidAccessKeyId" in t or "is not valid" in t:
+        return ("The key ID is not accepted. Use the keyID (it starts with 005...), not the key name, and make "
+                "sure the endpoint region matches the key's region. " + t[:120])
+    if "SignatureDoesNotMatch" in t:
+        return "The application key (secret) is wrong. Paste it again exactly as shown when it was created."
+    if "NoSuchBucket" in t:
+        return "The bucket name is wrong (names are case-sensitive) or the key belongs to a different account."
+    if "AccessDenied" in t or "not authorized" in t.lower() or "Unauthorized" in t:
+        return "This key is not allowed to use this bucket. Create a Read and Write key limited to the bucket."
+    return t[:200]
+
+
+def b2_put(key, data, ctype="application/octet-stream"):
+    """Upload one object to the attendance bucket. Falls back to a plain pre-signed PUT, which Backblaze
+    accepts even when the SDK's upload headers are rejected."""
+    b = _b2()
+    if not b:
+        raise RuntimeError("Backblaze B2 is not configured.")
+    try:
+        b[0].put_object(Bucket=b[1], Key=key, Body=data, ContentType=ctype)
+        return
+    except Exception as first:
+        import requests
+        try:
+            url = b[0].generate_presigned_url("put_object", Params={"Bucket": b[1], "Key": key,
+                                                                     "ContentType": ctype},
+                                              ExpiresIn=600, HttpMethod="PUT")
+            r = requests.put(url, data=data, headers={"Content-Type": ctype}, timeout=120)
+        except Exception as second:
+            raise RuntimeError(f"{first} | retry failed: {second}") from second
+        if r.status_code not in (200, 201, 204):
+            raise RuntimeError(f"{first} | retry HTTP {r.status_code}: {r.text[:150]}")
+
+
+def b2_selftest():
+    """Write, read back and delete a small object. Returns (ok, message)."""
+    b = _b2()
+    if not b:
+        return False, "Not configured."
+    key, data = f"_health/test_{int(time.time())}.txt", b"lab attendance storage test"
+    try:
+        b2_put(key, data, "text/plain")
+        got = b[0].get_object(Bucket=b[1], Key=key)["Body"].read()
+        try:
+            b[0].delete_object(Bucket=b[1], Key=key)
+        except Exception:
+            pass
+        return got == data, ("Write, read and delete all worked." if got == data
+                             else "The file read back differently from what was written.")
+    except Exception as e:
+        return False, b2_explain(e)
+
+
+def b2_usage():
+    """(total_bytes, {top folder: (files, bytes)}) of the attendance bucket."""
+    b = _b2()
+    per = {}
+    for page in b[0].get_paginator("list_objects_v2").paginate(Bucket=b[1]):
+        for o in page.get("Contents", []):
+            top = o["Key"].split("/")[0]
+            n, sz = per.get(top, (0, 0))
+            per[top] = (n + 1, sz + o["Size"])
+    return sum(v[1] for v in per.values()), per
+
+
+def prune_backups(keep=BACKUP_KEEP):
+    """Keep only the newest `keep` daily backups."""
+    b = _b2()
+    keys = []
+    for page in b[0].get_paginator("list_objects_v2").paginate(Bucket=b[1], Prefix="backups/lab_attendance_"):
+        keys += [o["Key"] for o in page.get("Contents", [])]
+    for k in sorted(keys)[:-keep] if len(keys) > keep else []:
+        b[0].delete_object(Bucket=b[1], Key=k)
+
+
+def _report_dept_slug():
+    u = st.session_state.get("user") or {}
+    did = st.session_state.get("lab_dept_id") or st.session_state.get("work_dept") or u.get("dept_id")
+    return _slug(dept_name(did)) if did else "college"
+
+
+def save_report(filename, data, ctype):
+    """Store a copy of a generated report in the attendance bucket: reports/<dept>/<year>/<name>_<time>.<ext>."""
+    stem, dot, ext = filename.rpartition(".")
+    stem, ext = (stem, "." + ext) if dot else (filename, "")
+    key = f"reports/{_report_dept_slug()}/{date.today().year}/{_slug(stem)}_{now():%Y%m%d_%H%M%S}{ext}"
+    try:
+        b2_put(key, data, ctype)
+        return True, key
+    except Exception as e:
+        return False, b2_explain(e)
+
+
+def cloud_download(label, data, file_name, mime, key=None):
+    """The usual download button, plus a button that files a copy in the attendance cloud storage."""
+    st.download_button(label, data, file_name, mime, key=key)
+    if _b2() and st.button("☁️ Save a copy to cloud storage",
+                           key="cloudsave_" + hashlib.md5((label + file_name + str(key)).encode()).hexdigest()[:10]):
+        ok, msg = save_report(file_name, data, mime)
+        (st.success if ok else st.error)(f"Saved to cloud storage: {msg}" if ok else f"Not saved: {msg}")
 
 
 def _slug(t):
@@ -349,12 +489,26 @@ def archive_session(sid):
         rec = session_record(sid)
         key = (f"records/{_slug(rec['department'])}/{rec['start_ts'][:4]}/{rec['start_ts'][5:7]}/"
                f"session_{sid}.json")
-        b[0].put_object(Bucket=b[1], Key=key, ContentType="application/json",
-                        Body=json.dumps(rec, indent=2, default=str).encode())
+        b2_put(key, json.dumps(rec, indent=2, default=str).encode(), "application/json")
         x("UPDATE sessions SET archived_ts=? WHERE id=?", (iso(now()), sid))
         return True, key
     except Exception as e:
-        return False, str(e)[:200]
+        return False, b2_explain(e)
+
+
+def archive_all_closed(progress=None):
+    """Save every closed session's record to the attendance bucket (used after switching to a new bucket).
+    Returns (saved, total, first few error messages)."""
+    ids = [r["id"] for r in q("SELECT id FROM sessions WHERE status='closed' ORDER BY id")]
+    saved, errs = 0, []
+    for n, i in enumerate(ids, 1):
+        ok, msg = archive_session(i)
+        saved += bool(ok)
+        if not ok and len(errs) < 3:
+            errs.append(f"session {i}: {msg}")
+        if progress:
+            progress(n / len(ids))
+    return saved, len(ids), errs
 
 
 def make_backup_zip():
@@ -378,7 +532,7 @@ def backup_to_b2(force=False):
             return True, key
         except Exception:
             pass
-    b[0].put_object(Bucket=b[1], Key=key, Body=make_backup_zip(), ContentType="application/zip")
+    b2_put(key, make_backup_zip(), "application/zip")
     return True, key
 
 
@@ -386,6 +540,7 @@ def backup_to_b2(force=False):
 def _daily_backup_check(day):
     try:
         backup_to_b2()
+        prune_backups()
     except Exception:
         pass
     return True
@@ -1607,7 +1762,7 @@ def pdf_export(key, filename, title, meta, sections, signatories=None):
             st.error("PDF export needs the 'reportlab' package. Add it to requirements.txt.")
     got = st.session_state.get(f"pdf_{key}")
     if got and got[0] == sig:
-        st.download_button("Download PDF", got[1], filename, "application/pdf", key=f"pdfd_{key}")
+        cloud_download("Download PDF", got[1], filename, "application/pdf", key=f"pdfd_{key}")
 
 
 def calc_attendance(dept, course_ids, batch, d_from, d_to, thr, stu=None):
@@ -1712,7 +1867,7 @@ def attendance_report(dept):
                           "Value": ["Lab attendance", dept_name(dept), cmap[course_id], batch, str(d_from),
                                     str(d_to), thr, len(sess), iso(now())]})
     base = f"attendance_{dept_name(dept)}_{d_from}_{d_to}"
-    st.download_button("Download Excel report",
+    cloud_download("Download Excel report",
                        excel_bytes([("About", about), ("Summary", sdf), ("Defaulters", dfl),
                                     ("By batch", bsum), ("By course", csum), ("Detail", detail)]),
                        base + ".xlsx", XLSX)
@@ -1832,7 +1987,7 @@ def theory_report(dept):
                           "Value": ["Theory attendance", dept_name(dept), label, str(d_from), str(d_to), thr,
                                     len(sess), iso(now())]})
     base = f"theory_attendance_{dept_name(dept)}_{d_from}_{d_to}"
-    st.download_button("Download Excel report",
+    cloud_download("Download Excel report",
                        excel_bytes([("About", about), ("By course", csum), ("By student", df),
                                     ("Defaulters", dfl), ("Student overall", sover), ("Detail", detail)]),
                        base + ".xlsx", XLSX, key="thr_xlsx")
@@ -1863,7 +2018,7 @@ def overall_report(dept):
     m["Attendance %"] = [round(100 * p / h, 1) if h else 0.0 for p, h in zip(m["Total present"], m["Total held"])]
     m["Status"] = ["Below threshold" if h and p < thr else "OK" for p, h in zip(m["Attendance %"], m["Total held"])]
     st.dataframe(m, hide_index=True)
-    st.download_button("Download Excel", excel_bytes([("Overall", m)]),
+    cloud_download("Download Excel", excel_bytes([("Overall", m)]),
                        f"overall_attendance_{dept_name(dept)}_{d_from}_{d_to}.xlsx", XLSX, key="ov_xlsx")
 
 
@@ -1918,7 +2073,7 @@ def department_summary(dept):
     about = pd.DataFrame({"Item": ["Report", "Department", "From", "To", "Threshold (%)", "Generated"],
                           "Value": ["Department summary", name, str(d_from), str(d_to), thr, iso(now())]})
     base = f"department_summary_{name}_{d_from}_{d_to}"
-    st.download_button("Download Excel", excel_bytes([("About", about), ("By course", csum), ("By batch", bsum),
+    cloud_download("Download Excel", excel_bytes([("About", about), ("By course", csum), ("By batch", bsum),
                                                       ("Defaulters", below), ("All students", df)]),
                        base + ".xlsx", XLSX)
     pdf_export("dept", base + ".pdf", f"Department Summary · {name}",
@@ -2050,7 +2205,7 @@ def semester_report(dept):
     sig_df = pd.DataFrame({"Role": [l for l, _ in sigs], "Name": [n for _, n in sigs],
                            "Signature": "", "Date": ""})
     base = f"semester_report_{name}_{prog}_sem{sem}_{d_from}_{d_to}".replace(" ", "_")
-    st.download_button("Download Excel (NAAC report)",
+    cloud_download("Download Excel (NAAC report)",
                        excel_bytes([("About", about), ("Course summary", csum), ("Student-wise", sdf),
                                     ("Defaulters", dfl[ATT_COLS]), ("Pending experiments", pend_df),
                                     ("Experiment records", recs), ("Signatories", sig_df)]),
@@ -2140,7 +2295,7 @@ def experiment_report(dept):
     about = pd.DataFrame({"Item": ["Report", "Department", "Course", "Batch", "Generated"],
                           "Value": ["Experiment completion", dept_name(dept), cmap[course_id], batch, iso(now())]})
     base = f"experiments_{dept_name(dept)}_{date.today()}"
-    st.download_button("Download experiment report (Excel)",
+    cloud_download("Download experiment report (Excel)",
                        excel_bytes([("About", about), ("By experiment", edf), ("By student", sdf),
                                     ("Records", recs)]), base + ".xlsx", XLSX)
     pdf_export("exp", base + ".pdf", "Experiment Completion Report",
@@ -2248,7 +2403,7 @@ def page_college():
                           "Value": ["All departments", str(d_from), str(d_to), thr, iso(now())]})
     xlsx_data = excel_bytes([("About", about), ("Departments", dsum),
                              ("Students", allstu), ("Experiments", edf)])
-    st.download_button("Download all-college report (Excel)", xlsx_data,
+    cloud_download("Download all-college report (Excel)", xlsx_data,
                        f"college_report_{d_from}_{d_to}.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     pdf_export("college", f"college_report_{d_from}_{d_to}.pdf", "All-College Lab Report",
@@ -2542,29 +2697,66 @@ def page_admin():
         set_setting("college_name", cn.strip())
         st.success("Saved.")
     st.subheader("Storage & backups")
-    st.write("Data tables: **Supabase PostgreSQL** ✅")
+    st.write("Live working tables (needed for QR scans and reports): **Supabase PostgreSQL** ✅")
+    cfg = b2_config()
     b = _b2()
     if not b:
-        st.warning("Backblaze B2 is not configured yet. Add the [b2] section to the Streamlit secrets.")
+        st.warning("Cloud storage for attendance data is not configured. Add a [b2_attendance] section "
+                   "(endpoint, key_id, app_key, bucket) to the Streamlit secrets.")
     else:
+        st.write(f"Attendance records, backups and saved reports: **Backblaze bucket '{b[1]}'** ✅  "
+                 f"(secrets section [{cfg['section']}], {cfg['endpoint'].split('//')[-1]})")
+        here = f"{b[1]}@{cfg['endpoint']}"
+        closed_n = q("SELECT COUNT(*) n FROM sessions WHERE status='closed'")[0]["n"]
         pending = q("SELECT COUNT(*) n FROM sessions WHERE status='closed' AND archived_ts IS NULL")[0]["n"]
-        st.write(f"Records & backups: **Backblaze bucket '{b[1]}'** ✅  ·  closed sessions not yet saved: **{pending}**")
-        c1, c2 = st.columns(2)
-        if c1.button("Back up now to Backblaze"):
+        if get_setting("b2_location", "") != here:
+            st.warning(f"This is a new storage location. Earlier records ({closed_n} closed sessions) are not "
+                       "in this bucket yet. Press **Save ALL closed sessions here** once to move them.")
+        else:
+            st.caption(f"Closed sessions: {closed_n} · not yet saved: {pending}")
+        c1, c2, c3 = st.columns(3)
+        if c1.button("Test the connection"):
+            ok, msg = b2_selftest()
+            (st.success if ok else st.error)(msg)
+        if c2.button("Back up now"):
             try:
                 st.success(f"Saved: {backup_to_b2(force=True)[1]}")
             except Exception as e:
-                st.error(f"Backup failed: {e}")
-        if c2.button("Save pending sessions to Backblaze"):
+                st.error(f"Backup failed: {b2_explain(e)}")
+        if c3.button("Save pending sessions"):
             ids = [r["id"] for r in q("SELECT id FROM sessions WHERE status='closed' AND archived_ts IS NULL")]
             done = sum(archive_session(i)[0] for i in ids)
             st.success(f"{done} of {len(ids)} saved.")
+        if st.button("Save ALL closed sessions here (use after changing the storage bucket)"):
+            bar = st.progress(0.0)
+            saved, total, errs = archive_all_closed(bar.progress)
+            if total == saved:
+                set_setting("b2_location", here)
+                st.success(f"All {total} closed sessions are saved in '{b[1]}'.")
+            else:
+                st.error(f"{saved} of {total} saved. " + " | ".join(errs))
+        if closed_n == 0 and get_setting("b2_location", "") != here:
+            set_setting("b2_location", here)   # nothing to move: this bucket is simply the starting point
+        if st.button("Show storage used"):
+            try:
+                total, per = b2_usage()
+                used_gb = total / 1024 ** 3
+                st.progress(min(1.0, used_gb / STORAGE_LIMIT_GB))
+                st.write(f"**{total / 1024 ** 2:.1f} MB** used of {STORAGE_LIMIT_GB} GB")
+                if per:
+                    st.dataframe(pd.DataFrame([{"Folder": k + "/", "Files": v[0],
+                                                "Size (MB)": round(v[1] / 1024 ** 2, 2)}
+                                               for k, v in sorted(per.items())]), hide_index=True)
+            except Exception as e:
+                st.error(b2_explain(e))
         try:
             recent = b[0].list_objects_v2(Bucket=b[1], Prefix="backups/").get("Contents", [])
             if recent:
                 st.caption("Latest backups: " + ", ".join(o["Key"].split("/")[-1] for o in recent[-5:]))
         except Exception:
             pass
+        st.caption(f"Folders: records/ (one file per closed session) · backups/ (daily, newest {BACKUP_KEEP} kept) "
+                   "· reports/ (copies you save from the Reports pages)")
     if st.button("Prepare a backup file to download"):
         st.session_state.bk = make_backup_zip()
     if st.session_state.get("bk"):

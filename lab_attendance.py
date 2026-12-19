@@ -30,7 +30,7 @@ import qrcode
 import streamlit as st
 import streamlit.components.v1 as components
 from psycopg2.extras import RealDictCursor
-from psycopg2.pool import ThreadedConnectionPool
+from psycopg2.pool import PoolError, ThreadedConnectionPool
 
 ROT_STEP, ROT_GRACE = 30, 1   # QR code changes every 30 s; accepted for 30-60 s
 SUBMIT_SEC = 120              # after a valid scan, time allowed to type roll number and PIN
@@ -38,6 +38,14 @@ MAX_FAILS, LOCK_MIN, PIN_LEN = 5, 10, 4
 TIME_SLOTS = ["09:00 - 11:00", "11:00 - 13:00", "14:00 - 16:00", "16:00 - 18:00"]
 THEORY_SLOTS = ["09:00 - 09:50", "10:00 - 10:50", "11:00 - 11:50", "12:00 - 12:50",
                 "14:00 - 14:50", "15:00 - 15:50", "16:00 - 16:50"]
+
+CODE_STEP, CODE_GRACE = 60, 1   # class code changes every 60 s; accepted for 60-120 s
+MODE_LABELS = {
+    "qr": "QR code shown on a screen",
+    "code": "Class code: read it out or write it on the board (no screen needed)",
+    "both": "Both: QR code on a screen and class code",
+    "roll": "Teacher roll call only (students do not use phones)",
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
@@ -118,6 +126,7 @@ ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS reason TEXT DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS portal_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS users_portal_key ON users(portal_key) WHERE portal_key IS NOT NULL;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'lab';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'qr';
 CREATE INDEX IF NOT EXISTS sessions_kind ON sessions(dept_id, kind, status);
 """
 
@@ -153,7 +162,7 @@ def _db_url():
 
 @st.cache_resource
 def _pool(url):
-    return ThreadedConnectionPool(1, 5, url, connect_timeout=15, cursor_factory=RealDictCursor)
+    return ThreadedConnectionPool(1, 10, url, connect_timeout=15, cursor_factory=RealDictCursor)
 
 
 class _Conn:
@@ -167,6 +176,16 @@ class _Conn:
         return cur
 
 
+def _getconn(pool):
+    """Wait (up to ~25 s) for a free connection instead of failing when a big class marks attendance at once."""
+    for _ in range(100):
+        try:
+            return pool.getconn()
+        except PoolError:
+            time.sleep(0.25)
+    return pool.getconn()
+
+
 @contextmanager
 def db():
     url = _db_url()
@@ -174,10 +193,10 @@ def db():
         st.error("The database is not configured. Add [database] url to the Streamlit secrets.")
         st.stop()
     pool = _pool(url)
-    raw = pool.getconn()
+    raw = _getconn(pool)
     if raw.closed:
         pool.putconn(raw, close=True)
-        raw = pool.getconn()
+        raw = _getconn(pool)
     try:
         yield _Conn(raw)
         raw.commit()
@@ -410,6 +429,51 @@ def rot_valid(token, given):
     return any(hmac.compare_digest(rot_code(token, slot - k).encode(), g) for k in range(ROT_GRACE + 1))
 
 
+def class_code(token, slot):
+    """4-digit code for the typed (no screen) way of marking attendance."""
+    d = hmac.new(token.encode(), b"code" + str(slot).encode(), hashlib.sha256).digest()
+    return f"{int.from_bytes(d[:4], 'big') % 10000:04d}"
+
+
+def current_class_code(token):
+    return class_code(token, int(time.time() // CODE_STEP))
+
+
+def class_code_valid(token, given):
+    slot = int(time.time() // CODE_STEP)
+    g = (given or "").strip().encode()
+    return any(hmac.compare_digest(class_code(token, slot - k).encode(), g) for k in range(CODE_GRACE + 1))
+
+
+def _nat(t):
+    """Natural sort key so that roll 9 comes before roll 10."""
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", str(t))]
+
+
+def parse_roll_list(text, rolls):
+    """'12, 45, 101-110' -> (set of roll numbers found in `rolls`, list of tokens not understood).
+    A range A-B means every roll from A to B in the class's sorted roll list."""
+    order = sorted(rolls, key=_nat)
+    pos = {r.upper(): i for i, r in enumerate(order)}
+    hit, bad = set(), []
+    for tok in re.split(r"[,;\s]+", (text or "").replace("\u2013", "-").strip()):
+        if not tok:
+            continue
+        if tok.upper() in pos:
+            hit.add(order[pos[tok.upper()]])
+            continue
+        done = False
+        for i, ch in enumerate(tok):      # try every '-' (rolls may contain a hyphen themselves)
+            if ch == "-" and tok[:i].upper() in pos and tok[i + 1:].upper() in pos:
+                a, b = sorted((pos[tok[:i].upper()], pos[tok[i + 1:].upper()]))
+                hit.update(order[a:b + 1])
+                done = True
+                break
+        if not done:
+            bad.append(tok)
+    return hit, bad
+
+
 def recent_fails(kind, ref):
     cutoff = iso(now() - timedelta(minutes=LOCK_MIN))
     return q("SELECT COUNT(*) n FROM attempts WHERE kind=? AND ref=? AND ts>=?",
@@ -577,11 +641,11 @@ DEVICE_USED = ("This device has already been used to mark another student in thi
                "Use your own phone or ask your teacher.")
 
 
-def student_mark(sess, roll, pin, device=""):
+def _check_student(dept_id, roll, pin):
+    """Roll number + PIN check with lock-out. Returns (True, student) or (False, message)."""
     bad = "Roll number or PIN is incorrect."
-    rows = q("SELECT * FROM students WHERE dept_id=? AND UPPER(roll)=UPPER(?)",
-             (sess["dept_id"], roll.strip()))
-    if not rows or not pin.strip():
+    rows = q("SELECT * FROM students WHERE dept_id=? AND UPPER(roll)=UPPER(?)", (dept_id, (roll or "").strip()))
+    if not rows or not (pin or "").strip():
         return False, bad
     s = rows[0]
     if recent_fails("student", s["id"]) >= MAX_FAILS:
@@ -590,14 +654,26 @@ def student_mark(sess, roll, pin, device=""):
         x("INSERT INTO attempts(kind,ref,ts) VALUES('student',?,?)", (s["id"], iso(now())))
         return False, bad
     clear_fails("student", s["id"])
+    return True, s
+
+
+def _not_eligible(sess, s):
+    """Empty string if this student belongs to the class, else the reason."""
     if sess.get("kind") == "theory":
         c = q("SELECT programme, semester FROM courses WHERE id=?", (sess["course_id"],))[0]
         mine_cls = ((s["programme"] or "").strip().lower(), (s["semester"] or "").strip().lower())
         this_cls = ((c["programme"] or "").strip().lower(), (c["semester"] or "").strip().lower())
         if mine_cls != this_cls:
-            return False, "This class is not for your programme and semester."
+            return "This class is not for your programme and semester."
     elif sess["batch"] != "All" and s["batch"].lower() != sess["batch"].lower():
-        return False, "This session is not for your batch."
+        return "This session is not for your batch."
+    return ""
+
+
+def _mark_student(sess, s, device, method):
+    why = _not_eligible(sess, s)
+    if why:
+        return False, why
     mine = q("SELECT 1 FROM attendance WHERE session_id=? AND student_id=?", (sess["id"], s["id"]))
     if mine:
         return True, f"You are already marked present, {s['name']}."
@@ -609,8 +685,8 @@ def student_mark(sess, roll, pin, device=""):
     late = 1 if late_after and mins_in > late_after else 0
     with db() as c:
         cur = c.execute("INSERT INTO attendance(session_id,student_id,ts,method,late,device_id) "
-                        "VALUES(?,?,?,'QR',?,?) ON CONFLICT DO NOTHING",
-                        (sess["id"], s["id"], iso(now()), late, device))
+                        "VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                        (sess["id"], s["id"], iso(now()), method, late, device))
         inserted = cur.rowcount
     if not inserted:   # a simultaneous submission got there first
         if q("SELECT 1 FROM attendance WHERE session_id=? AND student_id=?", (sess["id"], s["id"])):
@@ -618,8 +694,49 @@ def student_mark(sess, roll, pin, device=""):
         return False, DEVICE_USED
     if late:
         return True, (f"Attendance marked for {s['name']}, but flagged as LATE "
-                      f"({int(mins_in)} min after the session started). You may close this page.")
+                      f"({int(mins_in)} min after the class started). You may close this page.")
     return True, f"Attendance marked for {s['name']}. You may close this page."
+
+
+def student_mark(sess, roll, pin, device=""):
+    """QR route: the session is already known from the scanned code."""
+    ok, s = _check_student(sess["dept_id"], roll, pin)
+    if not ok:
+        return False, s
+    return _mark_student(sess, s, device, "QR")
+
+
+def student_mark_code(dept_id, roll, pin, code, device):
+    """Class-code route: the session is found from the department, the code and the student's class."""
+    ok, s = _check_student(dept_id, roll, pin)
+    if not ok:
+        return False, s
+    if recent_fails("code", s["id"]) >= MAX_FAILS:
+        return False, f"Too many wrong class codes. Try again after {LOCK_MIN} minutes or ask your teacher."
+    open_ = q("SELECT s.*, c.code AS ccode FROM sessions s JOIN courses c ON c.id=s.course_id "
+              "WHERE s.dept_id=? AND s.status='open' AND s.mode IN ('code','both')", (dept_id,))
+    hits = [r for r in open_ if scan_window_open(r) and class_code_valid(r["token"], code)]
+    if not hits:
+        x("INSERT INTO attempts(kind,ref,ts) VALUES('code',?,?)", (s["id"], iso(now())))
+        return False, "This class code is wrong or has expired. Check the code your teacher is showing now."
+    mine = [r for r in hits if not _not_eligible(r, s)]
+    if not mine:
+        return False, _not_eligible(hits[0], s)
+    sess = max(mine, key=lambda r: r["start_ts"])
+    clear_fails("code", s["id"])
+    dev = ""
+    if sess.get("one_per_device"):
+        if not device:
+            return False, "The page is still loading. Press the button again."
+        if device == "blocked":
+            return False, ("Your browser is blocking storage. Allow it (or leave private mode) and try again, "
+                           "or ask your teacher to mark you manually.")
+        dev = device
+    ok, msg = _mark_student(sess, s, dev, "Code")
+    if ok and msg.endswith("You may close this page."):
+        msg = msg.replace("You may close this page.",
+                          f"Class: {sess['ccode']} - {sess['topic']}. You may close this page.")
+    return ok, msg
 
 
 def make_qr(url):
@@ -635,6 +752,9 @@ def student_page(sid, token):
                 JOIN courses c ON c.id=s.course_id WHERE s.id=?""", (sid,))
     is_theory = bool(rows) and rows[0].get("kind") == "theory"
     st.title("📚 Theory Class Attendance" if is_theory else "🔬 Lab Attendance")
+    if rows and (rows[0].get("mode") or "qr") not in ("qr", "both"):
+        st.error("This class does not use QR scanning. Please ask your teacher how to mark attendance.")
+        return
     # The QR code is checked when the page opens; the student then has SUBMIT_SEC to submit.
     key = f"scan_{sid}_{token}"
     if rows and key not in st.session_state and rot_valid(rows[0]["token"], token):
@@ -747,13 +867,53 @@ def work_dept():
                                 format_func=lambda i: dept_name(i), key="work_dept")
 
 
+def student_code_page(dept_id):
+    """Fixed link for a department (?lc=<id>): roll number + PIN + the class code the teacher gives."""
+    st.title("📋 Class Attendance")
+    d = q("SELECT name FROM departments WHERE id=?", (dept_id,))
+    if not d:
+        st.error("This link is not valid.")
+        return
+    st.markdown(f"**{d[0]['name']}**  \nType your roll number, your PIN and the class code your teacher "
+                "has just given (read out or written on the board).")
+    device = device_id()
+    with st.form("markcode"):
+        roll = st.text_input("Roll number")
+        pin = st.text_input("Your PIN", type="password")
+        code = st.text_input("Class code (4 digits)", max_chars=4)
+        go = st.form_submit_button("Mark me present", type="primary")
+    if go:
+        ok, msg = student_mark_code(dept_id, roll, pin, code, device)
+        (st.success if ok else st.error)(msg)
+
+
 # ----------------------------------------------------------- teacher pages
+def _attendance_options(pfx, default_mode, win_default, win_max):
+    """How students mark attendance + the timing rules. Returns (mode, window, late_after, one_per_device)."""
+    keys = list(MODE_LABELS)
+    mode = st.radio("How will students mark attendance?", keys, index=keys.index(default_mode),
+                    format_func=MODE_LABELS.get, key=f"{pfx}_mode")
+    if mode == "roll":
+        st.caption("The class stays open for 3 hours. Enter the absent roll numbers on the class page "
+                   "and everyone else is marked present.")
+        return mode, 180, 0, False
+    if mode in ("code", "both"):
+        st.caption("The class page shows a 4-digit code that changes every minute, and a link for students. "
+                   "Students open the link and type roll number, PIN and the code.")
+    window = st.slider("Students can mark attendance for (minutes)", 5, win_max, win_default, key=f"{pfx}_window")
+    late_after = st.number_input("Flag entries as late after (minutes from start)", 1, window,
+                                 min(5, window), key=f"{pfx}_late")
+    one_dev = st.checkbox("Allow only one submission per device", value=True, key=f"{pfx}_dev",
+                          help="Stops one phone from marking several students.")
+    return mode, window, int(late_after), one_dev
+
+
 def page_new_session():
     u = st.session_state.user
     dept = work_dept()
     if not dept:
         return
-    st.header("Start a lab session")
+    st.subheader("Start a lab class")
     courses = q("SELECT * FROM courses WHERE dept_id=? ORDER BY code", (dept,))
     if not courses:
         st.info("No courses yet. A coordinator can add them under Setup.")
@@ -786,13 +946,9 @@ def page_new_session():
     if sdate != date.today():
         st.caption("The QR code goes live as soon as you press the button; the chosen date and "
                    "slot are recorded on the session and in reports.")
-    window = st.slider("Students can scan for (minutes)", 5, 60, 15)
-    late_after = st.number_input("Flag entries as late after (minutes from start)", 1, window,
-                                 min(5, window))
-    one_dev = st.checkbox("Allow only one submission per device", value=True,
-                          help="Stops one phone from marking several students.")
-    st.caption("The session closes automatically when the scan window ends. You can also close it earlier.")
-    if st.button("Start session & show QR", type="primary"):
+    mode, window, late_after, one_dev = _attendance_options("lab", "qr", 15, 60)
+    st.caption("The class closes automatically when the time above ends. You can also close it earlier.")
+    if st.button("Start lab class", type="primary"):
         if not topic.strip():
             st.error("Please enter the experiment or topic title.")
             return
@@ -803,13 +959,13 @@ def page_new_session():
             st.error("This batch is not assigned to you.")
             return
         sid = x("INSERT INTO sessions(dept_id,course_id,experiment_id,topic,batch,teacher_id,"
-                "start_ts,window_min,token,slot_date,slot,late_after_min,one_per_device) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "start_ts,window_min,token,slot_date,slot,late_after_min,one_per_device,mode) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (dept, course_id, exp_id, topic.strip(), batch, u["id"], iso(now()), window,
-                 secrets.token_urlsafe(8), str(sdate), slot, int(late_after), int(one_dev)))
+                 secrets.token_urlsafe(8), str(sdate), slot, int(late_after), int(one_dev), mode))
         audit(u["id"], "session_start", f"session {sid}; {sdate} {slot}")
         st.session_state.open_session = sid
-        st.session_state.lab_goto = "Session"
+        st.session_state.lab_sub_pending_lab = LIST_LABEL["lab"]
         st.rerun()
 
 
@@ -818,7 +974,7 @@ def page_new_theory():
     dept = work_dept()
     if not dept:
         return
-    st.header("Start a theory class")
+    st.subheader("Start a theory class")
     courses = q("SELECT * FROM courses WHERE dept_id=? ORDER BY code", (dept,))
     if not courses:
         st.info("No courses yet. A coordinator can add them under Setup.")
@@ -844,13 +1000,9 @@ def page_new_theory():
         t_to = t2.time_input("Period ends", dtime(10, 50), key="th_to")
         slot = f"{t_from:%H:%M} - {t_to:%H:%M}"
         slot_ok = t_to > t_from
-    window = st.slider("Students can scan for (minutes)", 5, 50, 10, key="th_window")
-    late_after = st.number_input("Flag entries as late after (minutes from start)", 1, window,
-                                 min(5, window), key="th_late")
-    one_dev = st.checkbox("Allow only one submission per device", value=True, key="th_dev",
-                          help="Stops one phone from marking several students.")
-    st.caption("The class closes automatically when the scan window ends. You can also close it earlier.")
-    if st.button("Start class & show QR", type="primary", key="th_start"):
+    mode, window, late_after, one_dev = _attendance_options("th", "both", 15, 60)
+    st.caption("The class closes automatically when the time above ends. You can also close it earlier.")
+    if st.button("Start theory class", type="primary", key="th_start"):
         if not topic.strip():
             st.error("Please enter the topic or unit taught.")
             return
@@ -861,13 +1013,13 @@ def page_new_theory():
             st.error("The custom period must end after it starts.")
             return
         sid = x("INSERT INTO sessions(dept_id,course_id,experiment_id,topic,batch,teacher_id,"
-                "start_ts,window_min,token,slot_date,slot,late_after_min,one_per_device,kind) "
-                "VALUES(?,?,NULL,?,'All',?,?,?,?,?,?,?,?,'theory')",
+                "start_ts,window_min,token,slot_date,slot,late_after_min,one_per_device,kind,mode) "
+                "VALUES(?,?,NULL,?,'All',?,?,?,?,?,?,?,?,'theory',?)",
                 (dept, course_id, topic.strip(), u["id"], iso(now()), window,
-                 secrets.token_urlsafe(8), str(sdate), slot, int(late_after), int(one_dev)))
+                 secrets.token_urlsafe(8), str(sdate), slot, int(late_after), int(one_dev), mode))
         audit(u["id"], "session_start", f"session {sid}; theory; {sdate} {slot}")
         st.session_state.open_session = sid
-        st.session_state.lab_goto = "Session"
+        st.session_state.lab_sub_pending_theory = LIST_LABEL["theory"]
         st.rerun()
 
 
@@ -899,6 +1051,30 @@ def live_list(sid):
         st.dataframe(pd.DataFrame(rows), hide_index=True)
     else:
         st.caption("No scans yet.")
+
+
+@st.fragment(run_every=5)
+def code_panel(sid, base, dept_id):
+    s = q("SELECT token, status, start_ts, window_min FROM sessions WHERE id=?", (sid,))[0]
+    if s["status"] == "open":
+        end = parse(s["start_ts"]) + timedelta(minutes=s["window_min"])
+        if now() > end:
+            auto_close_session(sid, end)
+            st.rerun()
+    if s["status"] != "open":
+        st.caption("Class closed.")
+        return
+    code = current_class_code(s["token"])
+    left = CODE_STEP - int(time.time()) % CODE_STEP
+    st.markdown("<div style='text-align:center;font-size:68px;font-weight:700;letter-spacing:14px;"
+                f"line-height:1.1'>{code}</div>", unsafe_allow_html=True)
+    st.caption(f"Class code. Read it out or write it on the board. A new code appears in {left} s; "
+               "the previous one still works for about a minute.")
+    link = f"{base}/?lc={dept_id}"
+    st.markdown("Students open this link and type roll number, PIN and the code:")
+    st.code(link, language=None)
+    with st.expander("QR for this link (it never changes: print it once and stick it on the wall)"):
+        st.image(make_qr(link), width=200)
 
 
 ATTEMPT_TYPES = ["Regular", "Repeat", "Makeup"]
@@ -1000,45 +1176,158 @@ def experiment_panel(s, u):
             st.rerun()
 
 
-def page_session():
+KIND_NAME = {"lab": "lab class", "theory": "theory class"}
+START_LABEL = {"lab": "Start a lab class", "theory": "Start a theory class"}
+LIST_LABEL = {"lab": "Lab classes: running and past", "theory": "Theory classes: running and past"}
+
+
+def _class_page(kind):
+    """One tab per kind of class. Everything a teacher does for that kind is inside it."""
+    u = st.session_state.user
+    key = f"lab_sub_{kind}"
+    pend = st.session_state.pop(f"lab_sub_pending_{kind}", None)
+    if pend:
+        st.session_state[key] = pend
+    opts = [START_LABEL[kind], LIST_LABEL[kind]]
+    if st.session_state.get(key) not in opts:
+        dept = (st.session_state.get("lab_dept_id") if st.session_state.get("lab_embedded") else u["dept_id"])
+        busy = dept and q("SELECT 1 FROM sessions WHERE dept_id=? AND teacher_id=? AND kind=? AND status='open' LIMIT 1",
+                          (dept, u["id"], kind))
+        st.session_state[key] = opts[1] if busy else opts[0]
+    st.header("Lab class" if kind == "lab" else "Theory class")
+    choice = st.radio("View", opts, key=key, horizontal=True, label_visibility="collapsed")
+    if choice == opts[0]:
+        (page_new_session if kind == "lab" else page_new_theory)()
+    else:
+        page_session(kind)
+
+
+def page_lab_class():
+    _class_page("lab")
+
+
+def page_theory_class():
+    _class_page("theory")
+
+
+def session_roster(dept, s, cols="id, roll, name"):
+    """The students expected in a class: the course's programme + semester (theory) or the batch (lab)."""
+    if s.get("kind") == "theory":
+        return course_roster(dept, s, cols)
+    return q(f"SELECT {cols} FROM students WHERE dept_id=? "
+             + ("" if s["batch"] == "All" else "AND LOWER(batch)=LOWER(?) ") + "ORDER BY roll",
+             (dept,) if s["batch"] == "All" else (dept, s["batch"]))
+
+
+def roll_call_panel(s, u, dept):
+    """Mark everyone present, then type the absentees. Works for every class, with or without phones."""
+    sid = s["id"]
+    roster = session_roster(dept, s)
+    closed = s["status"] == "closed"
+    with st.expander("Roll call: mark everyone present, then enter the absentees",
+                     expanded=(s.get("mode") == "roll" and not closed)):
+        if not roster:
+            st.info("No students are expected in this class yet (check the course's programme and semester, "
+                    "or the batch).")
+            return
+        present = {r["student_id"] for r in q("SELECT student_id FROM attendance WHERE session_id=?", (sid,))}
+        st.caption(f"{len(roster)} students are expected. Type the roll numbers of the students who are ABSENT, "
+                   "for example `12, 45, 101-110` (a range means every roll from the first to the last in the "
+                   "sorted list). Everyone else who is not yet present will be marked present.")
+        text = st.text_area("Absent roll numbers", key=f"rc_abs_{sid}")
+        absent, bad = parse_roll_list(text, [r["roll"] for r in roster])
+        ab_up = {a.upper() for a in absent}
+        to_mark = [r for r in roster if r["roll"].upper() not in ab_up and r["id"] not in present]
+        scanned_abs = [r for r in roster if r["roll"].upper() in ab_up and r["id"] in present]
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Will be marked present", len(to_mark))
+        c2.metric("Absent", len(absent))
+        c3.metric("Already present", len(present))
+        if bad:
+            st.error("Not understood or not in this class: " + ", ".join(bad))
+        drop = False
+        if scanned_abs:
+            st.warning("These students are in your absent list but already marked themselves present: "
+                       + ", ".join(r["roll"] for r in scanned_abs))
+            drop = st.checkbox("Remove them from present as well", key=f"rc_drop_{sid}")
+        everyone = True
+        if not absent and to_mark:
+            everyone = st.checkbox("Nobody is absent: mark all of them present", key=f"rc_all_{sid}")
+        why = st.text_input("Reason" + (" (required, class is closed)" if closed else " (optional)"),
+                            key=f"rc_why_{sid}")
+        if st.button("Mark the rest present", key=f"rc_go_{sid}"):
+            if bad:
+                st.error("Please correct the roll numbers first.")
+            elif closed and not why.strip():
+                st.error("A reason is required to change a closed class.")
+            elif not everyone:
+                st.error("Tick the box to confirm that nobody is absent.")
+            elif not to_mark and not (drop and scanned_abs):
+                st.info("Nothing to change.")
+            else:
+                with db() as c:
+                    for r in to_mark:
+                        c.execute("INSERT INTO attendance(session_id,student_id,ts,method) "
+                                  "VALUES(?,?,?,'Roll call') ON CONFLICT DO NOTHING", (sid, r["id"], iso(now())))
+                    if drop:
+                        for r in scanned_abs:
+                            c.execute("DELETE FROM attendance WHERE session_id=? AND student_id=?", (sid, r["id"]))
+                            c.execute("DELETE FROM experiment_completion WHERE session_id=? AND student_id=?",
+                                      (sid, r["id"]))
+                absent_txt = ", ".join(sorted(absent, key=_nat)) or "none"
+                audit(u["id"], "roll_call", f"session {sid}; marked present: {len(to_mark)}; "
+                      f"absent: {absent_txt[:300]}" + ("; removed scanned absentees" if drop and scanned_abs else ""),
+                      why)
+                if closed:
+                    archive_session(sid)
+                st.session_state.flash = ("success", f"Roll call saved: {len(to_mark)} marked present, "
+                                                     f"{len(absent)} absent.")
+                st.rerun()
+
+
+def page_session(kind="lab"):
     u = st.session_state.user
     dept = work_dept()
     if not dept:
         return
-    st.header("Session")
     flash = st.session_state.pop("flash", None)
     if flash:
         (st.success if flash[0] == "success" else st.warning)(flash[1])
     sql = ("SELECT s.*, c.code, c.programme, c.semester FROM sessions s JOIN courses c ON c.id=s.course_id "
-           "WHERE s.dept_id=?")
-    args = [dept]
+           "WHERE s.dept_id=? AND s.kind=?")
+    args = [dept, kind]
     if u["role"] == "teacher":
         sql += " AND s.teacher_id=?"
         args.append(u["id"])
     rows = q(sql + " ORDER BY s.id DESC LIMIT 40", args)
     if not rows:
-        st.info("No sessions yet. Start one from 'New session' or 'Theory class'.")
+        st.info(f"No {KIND_NAME[kind]}es yet. Open '{START_LABEL[kind]}' above to begin.")
         return
     ids = [r["id"] for r in rows]
     default = st.session_state.get("open_session")
-    sid = st.selectbox("Session", ids, index=ids.index(default) if default in ids else 0,
-                       format_func=lambda i: next(
-                           f"{'📚 ' if r.get('kind') == 'theory' else ''}#{r['id']} · {r.get('slot_date') or r['start_ts'][:10]} "
+    sid = st.selectbox("Class", ids, index=ids.index(default) if default in ids else 0, format_func=lambda i: next(
+                           f"#{r['id']} · {r.get('slot_date') or r['start_ts'][:10]} "
                            f"{r.get('slot') or r['start_ts'][11:16]} · {r['code']} · {r['topic']} · "
                            f"{r['batch']} · {r['status']}" for r in rows if r["id"] == i))
     s = next(r for r in rows if r["id"] == sid)
 
     if s["status"] == "open":
         base = get_setting("base_url", default_url()).rstrip("/")
+        mode = s.get("mode") or "qr"
         left, right = st.columns([1, 1.4])
         with left:
-            qr_panel(sid, base)
+            if mode in ("qr", "both"):
+                qr_panel(sid, base)
+            if mode in ("code", "both"):
+                code_panel(sid, base, dept)
+            if mode == "roll":
+                st.info("Roll-call class: students do not use phones. Open 'Roll call' below and enter the absentees.")
         with right:
             end = parse(s["start_ts"]) + timedelta(minutes=s["window_min"])
             if now() <= end:
-                st.success(f"Scanning open for {max(1, int((end - now()).total_seconds() // 60))} more min")
+                st.success(f"Class open for {max(1, int((end - now()).total_seconds() // 60))} more min")
             else:
-                st.warning("Scan window ended. Extend it, or add students manually below.")
+                st.warning("The time is over. Extend it, or add students below.")
             if "localhost" in base:
                 st.caption("⚠️ The app address is still 'localhost'. Phones cannot open it. "
                            "Set the real address under Administration → App address.")
@@ -1077,13 +1366,10 @@ def page_session():
     if s.get("kind") != "theory":      # theory classes have no experiment-completion panel
         experiment_panel(s, u)
 
+    roll_call_panel(s, u, dept)
+
     with st.expander("Manual attendance changes"):
-        if s.get("kind") == "theory":
-            sts = course_roster(dept, s, "id, roll, name")
-        else:
-            sts = q("SELECT id, roll, name FROM students WHERE dept_id=? "
-                    + ("" if s["batch"] == "All" else "AND LOWER(batch)=LOWER(?) ") + "ORDER BY roll",
-                    (dept,) if s["batch"] == "All" else (dept, s["batch"]))
+        sts = session_roster(dept, s)
         present = {r["student_id"] for r in q("SELECT student_id FROM attendance WHERE session_id=?", (sid,))}
         label = {r["id"]: f"{r['roll']} · {r['name']}" for r in sts}
         add = st.multiselect("Mark present", [i for i in label if i not in present], format_func=label.get)
@@ -2363,7 +2649,7 @@ def _portal_sync(portal):
 
 
 def _lab_pages(u):
-    pages = {"New session": page_new_session, "Theory class": page_new_theory, "Session": page_session,
+    pages = {"Lab class": page_lab_class, "Theory class": page_theory_class,
              "Students": page_students, "Reports": page_reports}
     if u["role"] in ("admin", "coordinator"):
         pages["Setup"] = page_setup
@@ -2404,7 +2690,10 @@ def render_student():
     auto_close_expired()
     p = st.query_params
     try:
-        student_page(int(p.get("s", "")), p.get("t", ""))
+        if "lc" in p:
+            student_code_page(int(p.get("lc", "")))
+        else:
+            student_page(int(p.get("s", "")), p.get("t", ""))
     except ValueError:
         st.error("Invalid link.")
 
@@ -2413,14 +2702,11 @@ def render_student():
 def main():
     init_db()
     auto_close_expired()
-    if "s" not in st.query_params:
+    if "s" not in st.query_params and "lc" not in st.query_params:
         _daily_backup_check(str(date.today()))
     p = st.query_params
-    if "s" in p:
-        try:
-            student_page(int(p["s"]), p.get("t", ""))
-        except ValueError:
-            st.error("Invalid link.")
+    if "s" in p or "lc" in p:
+        render_student()
         return
     if "user" not in st.session_state:
         login_page()
@@ -2430,7 +2716,7 @@ def main():
         st.title("Welcome")
         change_pw_form(forced=True)
         return
-    pages = {"New session": page_new_session, "Theory class": page_new_theory, "Session": page_session,
+    pages = {"Lab class": page_lab_class, "Theory class": page_theory_class,
              "Students": page_students, "Reports": page_reports}
     if u["role"] in ("admin", "coordinator"):
         pages["Setup"] = page_setup

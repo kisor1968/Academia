@@ -2843,6 +2843,146 @@ def page_audit():
     st.download_button("Download CSV", df.to_csv(index=False).encode(), f"audit_{d_from}_{d_to}.csv", "text/csv")
 
 
+# ------------------------------------------------- start afresh: clear attendance records
+CONFIRM_WORD = "DELETE"
+
+
+def _record_counts(dept_id=None):
+    """(lab classes, theory classes, attendance entries, experiment records) for one department or all."""
+    w, a = ("", ()) if dept_id is None else (" WHERE dept_id=?", (dept_id,))
+    kinds = {r["kind"]: r["n"] for r in q("SELECT kind, COUNT(*) n FROM sessions" + w + " GROUP BY kind", a)}
+    att = q("SELECT COUNT(*) n FROM attendance WHERE session_id IN (SELECT id FROM sessions" + w + ")", a)[0]["n"]
+    exp = q("SELECT COUNT(*) n FROM experiment_completion" + w, a)[0]["n"]
+    return kinds.get("lab", 0), kinds.get("theory", 0), att, exp
+
+
+def clear_records(dept_id=None, clear_attempts=True, clear_audit=False):
+    """Delete classes, attendance entries and experiment records. dept_id=None means every department.
+    Students, courses, batches, staff and settings are never touched."""
+    with db() as c:
+        if dept_id is None:
+            c.execute("TRUNCATE experiment_completion, attendance, sessions RESTART IDENTITY")
+            if clear_attempts:
+                c.execute("DELETE FROM attempts")
+            if clear_audit:
+                c.execute("DELETE FROM audit_log")
+        else:
+            c.execute("DELETE FROM experiment_completion WHERE dept_id=?", (dept_id,))
+            c.execute("DELETE FROM attendance WHERE session_id IN (SELECT id FROM sessions WHERE dept_id=?)",
+                      (dept_id,))
+            c.execute("DELETE FROM sessions WHERE dept_id=?", (dept_id,))
+            if clear_attempts:
+                c.execute("DELETE FROM attempts WHERE kind IN ('student','code') "
+                          "AND ref IN (SELECT id FROM students WHERE dept_id=?)", (dept_id,))
+
+
+def delete_cloud_records(dept_id=None):
+    """Delete the per-class files under records/ (all departments, or one). backups/ and reports/ stay."""
+    b = _b2()
+    if not b:
+        return 0
+    prefix = "records/" if dept_id is None else f"records/{_slug(dept_name(dept_id))}/"
+    keys = []
+    for page in b[0].get_paginator("list_objects_v2").paginate(Bucket=b[1], Prefix=prefix):
+        keys += [o["Key"] for o in page.get("Contents", [])]
+    for i in range(0, len(keys), 500):
+        chunk = keys[i:i + 500]
+        try:
+            b[0].delete_objects(Bucket=b[1], Delete={"Objects": [{"Key": k} for k in chunk], "Quiet": True})
+        except Exception:
+            for k in chunk:
+                b[0].delete_object(Bucket=b[1], Key=k)
+    return len(keys)
+
+
+def clear_records_panel():
+    u = st.session_state.user
+    if u["role"] != "admin":
+        return
+    msg = st.session_state.pop("lab_clear_msg", None)
+    n = st.session_state.get("clr_nonce", 0)      # new widget keys after a deletion: nothing stays ticked
+    with st.expander("Clear attendance records (start afresh)", expanded=bool(msg)):
+        if msg:
+            st.success(msg)
+        st.warning("This permanently deletes lab and theory classes, their attendance entries and their experiment "
+                   "records. Students and their PINs, courses, experiments, batches, staff and settings are kept. "
+                   "It cannot be undone, so save a backup first.")
+        deps = q("SELECT id, name FROM departments ORDER BY name")
+        opts = [None] + [d["id"] for d in deps]
+        names = {d["id"]: d["name"] for d in deps}
+        scope = st.selectbox("What to delete", opts, key="clr_scope",
+                             format_func=lambda i: "All departments" if i is None else f"Only {names[i]}")
+        lab_n, th_n, att_n, exp_n = _record_counts(scope)
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Lab classes", lab_n)
+        c2.metric("Theory classes", th_n)
+        c3.metric("Attendance entries", att_n)
+        c4.metric("Experiment records", exp_n)
+        if not (lab_n or th_n):
+            st.info("There are no classes to delete here.")
+            return
+
+        st.markdown("**Step 1. Save a backup**")
+        if st.button("Prepare a backup file to download", key="clr_prep"):
+            st.session_state.clr_bk = make_backup_zip()
+        if st.session_state.get("clr_bk"):
+            st.download_button("Download backup (zip)", st.session_state.clr_bk,
+                               f"lab_attendance_before_clear_{date.today()}.zip", "application/zip", key="clr_dl")
+        has_b2 = bool(_b2())
+        auto_b2 = st.checkbox("Also back up to Backblaze automatically before deleting (deletion stops if it fails)",
+                              value=True, key="clr_b2") if has_b2 else False
+        st.markdown("**Step 2. Choose the details**")
+        att_clr = st.checkbox("Also clear the PIN and class-code lock-out counters", value=True, key="clr_att")
+        aud_clr = False
+        if scope is None:
+            aud_clr = st.checkbox("Also clear the audit log (not recommended: it shows when and why records were reset)",
+                                  value=False, key="clr_aud")
+        cloud_clr = False
+        if has_b2:
+            cloud_clr = st.checkbox("Also delete the Backblaze copies of the classes (the records/ folder; "
+                                    "backups and saved reports are kept)", value=True, key="clr_cloud",
+                                    help="Recommended when you delete everything: class numbers start again at 1 "
+                                         "and would overwrite old files.")
+        st.markdown("**Step 3. Confirm**")
+        saved = st.checkbox("I have saved a backup and I want to delete these records", key=f"clr_saved_{n}")
+        why = st.text_input("Reason (required)", key=f"clr_why_{n}", placeholder="For example: start of new academic year")
+        word = st.text_input(f"Type {CONFIRM_WORD} to confirm", key=f"clr_word_{n}")
+        if st.button("Delete the records permanently", type="primary", key="clr_go"):
+            if not saved:
+                st.error("Please save a backup and tick the box first.")
+            elif not why.strip():
+                st.error("A reason is required.")
+            elif word.strip() != CONFIRM_WORD:
+                st.error(f"Type {CONFIRM_WORD} (capital letters) to confirm.")
+            else:
+                if auto_b2:
+                    try:
+                        backup_to_b2(force=True)
+                    except Exception as e:
+                        st.error(f"The automatic backup failed, so nothing was deleted: {b2_explain(e)}")
+                        return
+                clear_records(scope, att_clr, aud_clr)
+                gone, cloud_err = 0, ""
+                if cloud_clr:
+                    try:
+                        gone = delete_cloud_records(scope)
+                    except Exception as e:
+                        cloud_err = b2_explain(e)
+                where = "all departments" if scope is None else names[scope]
+                audit(u["id"], "records_cleared",
+                      f"scope: {where}; {lab_n} lab and {th_n} theory classes, {att_n} attendance entries, "
+                      f"{exp_n} experiment records removed; cloud files deleted: {gone}", why)
+                for k in ("open_session", "clr_bk"):
+                    st.session_state.pop(k, None)
+                st.session_state.clr_nonce = n + 1
+                st.session_state.lab_clear_msg = (
+                    f"Done ({where}): {lab_n} lab and {th_n} theory classes, {att_n} attendance entries and "
+                    f"{exp_n} experiment records were deleted"
+                    + (f", and {gone} Backblaze files." if cloud_clr and not cloud_err else ".")
+                    + (f" The Backblaze files could not be deleted: {cloud_err}" if cloud_err else ""))
+                st.rerun()
+
+
 def page_admin():
     st.header("Administration")
     st.subheader("Departments")
@@ -2944,6 +3084,7 @@ def page_admin():
                 st.success("Restored. Please refresh the page and log in with an account from the backup.")
             except Exception as e:
                 st.error(str(e))
+    clear_records_panel()
 
 
 # ------------------------------------------------- use inside the departmental portal

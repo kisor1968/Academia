@@ -951,7 +951,7 @@ def student_page(sid, token):
 
 # -------------------------------------------------------------- auth pages
 def login_page():
-    st.title("🔬 College Lab Attendance")
+    st.title("📋 College Attendance")
     depts = q("SELECT * FROM departments ORDER BY name")
     admin_label = "— Administration —"
     choice = st.selectbox("Department", [admin_label] + [d["name"] for d in depts])
@@ -1440,6 +1440,206 @@ def roll_call_panel(s, u, dept):
                 st.rerun()
 
 
+# Teachers can always remove a class that is still open or has no attendance. A closed class with
+# attendance can be removed by a coordinator or administrator; set this to True to let teachers do it too.
+TEACHER_CAN_DELETE_CLOSED = False
+
+
+def _attendance_table(s, dept):
+    """One row per expected student (plus anyone present who is no longer expected)."""
+    sid = s["id"]
+    sts = session_roster(dept, s)
+    marks = {r["student_id"]: r for r in q("SELECT student_id, late, method FROM attendance WHERE session_id=?", (sid,))}
+    known = {r["id"] for r in sts}
+    extra = [i for i in marks if i not in known]
+    if extra:
+        sts = sts + q("SELECT id, roll, name FROM students WHERE id IN (%s) ORDER BY roll" % ",".join("?" * len(extra)),
+                      extra)
+    rows = []
+    for r in sts:
+        m = marks.get(r["id"])
+        rows.append({"id": r["id"], "Roll": r["roll"], "Name": r["name"], "Present": bool(m),
+                     "Late": bool(m and m["late"]), "How": (m["method"] if m else "")})
+    return pd.DataFrame(rows, columns=["id", "Roll", "Name", "Present", "Late", "How"]).set_index("id")
+
+
+def apply_attendance_edit(s, u, before, after, reason):
+    """Save the differences between two attendance tables. Returns (added, removed, late_on, late_off) counts."""
+    sid = s["id"]
+    add, rem, late_on, late_off = [], [], [], []
+    for i in after.index:
+        b, a = before.loc[i], after.loc[i]
+        if not b["Present"] and a["Present"]:
+            add.append(i)
+            if a["Late"]:
+                late_on.append(i)
+        elif b["Present"] and not a["Present"]:
+            rem.append(i)
+        elif b["Present"] and a["Present"]:
+            if not b["Late"] and a["Late"]:
+                late_on.append(i)
+            elif b["Late"] and not a["Late"]:
+                late_off.append(i)
+    if not (add or rem or late_on or late_off):
+        return 0, 0, 0, 0
+    with db() as c:
+        for i in add:
+            c.execute("INSERT INTO attendance(session_id,student_id,ts,method,late) VALUES(?,?,?,'Manual',?) "
+                      "ON CONFLICT DO NOTHING", (sid, int(i), iso(now()), 1 if i in late_on else 0))
+        for i in late_on:
+            if i not in add:
+                c.execute("UPDATE attendance SET late=1 WHERE session_id=? AND student_id=?", (sid, int(i)))
+        for i in late_off:
+            c.execute("UPDATE attendance SET late=0 WHERE session_id=? AND student_id=?", (sid, int(i)))
+        for i in rem:
+            c.execute("DELETE FROM attendance WHERE session_id=? AND student_id=?", (sid, int(i)))
+            c.execute("DELETE FROM experiment_completion WHERE session_id=? AND student_id=?", (sid, int(i)))
+    rolls = before["Roll"].to_dict()
+    names = lambda ids: ", ".join(str(rolls[i]) for i in ids) or "none"
+    audit(u["id"], "manual_edit", f"session {sid}; added: {names(add)}; removed: {names(rem)}; "
+                                  f"marked late: {names(late_on)}; late cleared: {names(late_off)}", reason)
+    if s["status"] == "closed":
+        archive_session(sid)   # keep the Backblaze record in step
+    return len(add), len(rem), len(late_on), len(late_off)
+
+
+def attendance_editor(s, u, dept):
+    """Tick or untick Present and Late for any student, then save with a reason."""
+    sid = s["id"]
+    closed = s["status"] == "closed"
+    with st.expander("Modify or remove attendance entries"):
+        before = _attendance_table(s, dept)
+        if before.empty:
+            st.info("No students are expected in this class yet (check the course's programme and semester, "
+                    "or the batch).")
+            return
+        st.caption("Tick **Present** to add a student, untick it to remove the entry. Tick **Late** to flag a "
+                   "late arrival, untick it to clear the flag. Then press Save.")
+        shown = before.copy()
+        edited = st.data_editor(shown, hide_index=True, key=f"att_edit_{sid}",
+                                height=min(440, 38 + 35 * len(shown)), disabled=["Roll", "Name", "How"],
+                                column_config={"Present": st.column_config.CheckboxColumn("Present"),
+                                               "Late": st.column_config.CheckboxColumn("Late"),
+                                               "How": st.column_config.TextColumn("Marked by")})
+        edited = edited.copy()
+        edited.loc[~edited["Present"], "Late"] = False       # an absent student cannot be late
+        changed = edited[["Present", "Late"]].ne(before[["Present", "Late"]]).any(axis=1).sum()
+        reason = st.text_input("Reason" + (" (required, the class is closed)" if closed else " (optional)"),
+                               key=f"att_why_{sid}")
+        st.caption(f"{int(changed)} change(s) waiting to be saved.")
+        if st.button("Save attendance changes", key=f"att_save_{sid}"):
+            if closed and not reason.strip():
+                st.error("A reason is required to change a closed class.")
+            elif not changed:
+                st.info("Nothing to change.")
+            else:
+                a, r_, lo, lf = apply_attendance_edit(s, u, before, edited, reason)
+                st.session_state.flash = ("success", f"Saved: {a} added, {r_} removed, {lo} marked late, "
+                                                     f"{lf} late flags cleared.")
+                st.rerun()
+
+
+def edit_class_panel(s, u, dept):
+    """Correct the details of a class: topic or experiment, date, period and (lab) batch."""
+    sid = s["id"]
+    closed = s["status"] == "closed"
+    lab = s.get("kind") != "theory"
+    with st.expander("Modify class details"):
+        st.caption("Use this to correct a wrong topic, date or period" + (" or batch" if lab else "") + ". "
+                   "To change the course, remove the class and start a new one.")
+        exp_id, topic = s.get("experiment_id"), s["topic"]
+        if lab:
+            exps = q("SELECT * FROM experiments WHERE course_id=? ORDER BY number, id", (s["course_id"],))
+            emap = {e["id"]: f"{e['number'] or ''} {e['title']}".strip() for e in exps}
+            opts = [None] + list(emap)
+            exp_id = st.selectbox("Experiment", opts, index=opts.index(exp_id) if exp_id in opts else 0,
+                                  format_func=lambda i: "Other (type below)" if i is None else emap[i],
+                                  key=f"cls_exp_{sid}")
+            topic = emap[exp_id] if exp_id else st.text_input("Experiment / topic title", s["topic"],
+                                                              key=f"cls_topic_{sid}")
+        else:
+            topic = st.text_input("Topic / unit taught", s["topic"], key=f"cls_topic_{sid}")
+        cur_date = s.get("slot_date") or s["start_ts"][:10]
+        try:
+            cur_d = date.fromisoformat(cur_date)
+        except ValueError:
+            cur_d = date.today()
+        c1, c2 = st.columns(2)
+        new_d = c1.date_input("Class date", cur_d, max_value=date.today(), key=f"cls_date_{sid}")
+        slot = c2.text_input("Time slot / period", s.get("slot") or "", key=f"cls_slot_{sid}",
+                             help="For example 09:00 - 11:00")
+        batch = s["batch"]
+        if lab:
+            mine = teacher_batches(u["id"]) if u["role"] == "teacher" else []
+            choices = mine if mine else ["All"] + dept_batches(dept)
+            if batch not in choices:
+                choices = [batch] + choices
+            batch = st.selectbox("Batch", choices, index=choices.index(batch), key=f"cls_batch_{sid}")
+        reason = st.text_input("Reason" + (" (required, the class is closed)" if closed else " (optional)"),
+                               key=f"cls_why_{sid}")
+        if st.button("Save class details", key=f"cls_save_{sid}"):
+            new = {"topic": (topic or "").strip(), "slot_date": str(new_d), "slot": slot.strip(),
+                   "batch": batch, "experiment_id": exp_id}
+            old = {"topic": s["topic"], "slot_date": cur_date, "slot": s.get("slot") or "",
+                   "batch": s["batch"], "experiment_id": s.get("experiment_id")}
+            diff = {k: (old[k], new[k]) for k in new if new[k] != old[k]}
+            if not new["topic"]:
+                st.error("The topic cannot be empty.")
+            elif not new["slot"]:
+                st.error("Please enter the time slot or period.")
+            elif not diff:
+                st.info("Nothing to change.")
+            elif closed and not reason.strip():
+                st.error("A reason is required to change a closed class.")
+            else:
+                x("UPDATE sessions SET topic=?, slot_date=?, slot=?, batch=?, experiment_id=? WHERE id=?",
+                  (new["topic"], new["slot_date"], new["slot"], new["batch"], new["experiment_id"], sid))
+                if "experiment_id" in diff:       # keep saved experiment records in step with the class
+                    x("UPDATE experiment_completion SET experiment_id=? WHERE session_id=?",
+                      (new["experiment_id"], sid))
+                audit(u["id"], "session_edit", f"session {sid}; " + "; ".join(
+                    f"{k}: {a} -> {b}" for k, (a, b) in diff.items()), reason)
+                if closed:
+                    archive_session(sid)
+                st.session_state.flash = ("success", "Class details saved.")
+                st.rerun()
+
+
+def delete_class_panel(s, u):
+    """Remove a whole class together with its attendance entries and experiment records."""
+    sid = s["id"]
+    n_att = q("SELECT COUNT(*) n FROM attendance WHERE session_id=?", (sid,))[0]["n"]
+    n_exp = q("SELECT COUNT(*) n FROM experiment_completion WHERE session_id=?", (sid,))[0]["n"]
+    allowed = (u["role"] in ("admin", "coordinator") or s["status"] == "open" or n_att == 0
+               or TEACHER_CAN_DELETE_CLOSED)
+    with st.expander("Remove this class"):
+        st.warning(f"This permanently removes the class, its {n_att} attendance entries and its {n_exp} experiment "
+                   "records. Reports will no longer count it. The removal is kept in the audit log.")
+        if not allowed:
+            st.info("A closed class that has attendance can be removed only by a coordinator or an administrator. "
+                    "Ask one of them, or correct the entries under 'Modify or remove attendance entries'.")
+            return
+        why = st.text_input("Reason (required)", key=f"del_why_{sid}")
+        sure = st.checkbox("I understand that this cannot be undone", key=f"del_ok_{sid}")
+        if st.button("Remove this class", type="primary", key=f"del_go_{sid}"):
+            if not why.strip():
+                st.error("A reason is required to remove a class.")
+            elif not sure:
+                st.error("Tick the box to confirm.")
+            else:
+                info = (f"{s.get('code', '')} '{s['topic']}' {s.get('slot_date') or s['start_ts'][:10]} "
+                        f"{s.get('slot') or ''}; {s.get('kind', 'lab')} class; {n_att} attendance entries and "
+                        f"{n_exp} experiment records removed")
+                with db() as c:
+                    c.execute("DELETE FROM experiment_completion WHERE session_id=?", (sid,))
+                    c.execute("DELETE FROM attendance WHERE session_id=?", (sid,))
+                    c.execute("DELETE FROM sessions WHERE id=?", (sid,))
+                audit(u["id"], "session_delete", f"session {sid}; {info}", why)
+                st.session_state.pop("open_session", None)
+                st.session_state.flash = ("success", f"Class #{sid} was removed.")
+                st.rerun()
+
+
 def page_session(kind="lab"):
     u = st.session_state.user
     dept = work_dept()
@@ -1523,38 +1723,11 @@ def page_session(kind="lab"):
 
     roll_call_panel(s, u, dept)
 
-    with st.expander("Manual attendance changes"):
-        sts = session_roster(dept, s)
-        present = {r["student_id"] for r in q("SELECT student_id FROM attendance WHERE session_id=?", (sid,))}
-        label = {r["id"]: f"{r['roll']} · {r['name']}" for r in sts}
-        add = st.multiselect("Mark present", [i for i in label if i not in present], format_func=label.get)
-        rem = st.multiselect("Remove from present", [i for i in label if i in present], format_func=label.get)
-        late_ids = {r["student_id"] for r in q("SELECT student_id FROM attendance WHERE session_id=? "
-                                                "AND late=1", (sid,))}
-        clr = st.multiselect("Override: clear the late flag", [i for i in label if i in late_ids],
-                             format_func=label.get)
-        reason = st.text_input("Reason" + (" (required, session is closed)" if s["status"] == "closed" else ""))
-        if st.button("Apply changes"):
-            if s["status"] == "closed" and not reason.strip():
-                st.error("A reason is required to change a closed session.")
-            elif add or rem or clr:
-                with db() as c:
-                    for i in clr:
-                        c.execute("UPDATE attendance SET late=0 WHERE session_id=? AND student_id=?", (sid, i))
-                    for i in add:
-                        c.execute("INSERT INTO attendance(session_id,student_id,ts,method) "
-                                  "VALUES(?,?,?,'Manual') ON CONFLICT DO NOTHING", (sid, i, iso(now())))
-                    for i in rem:
-                        c.execute("DELETE FROM attendance WHERE session_id=? AND student_id=?", (sid, i))
-                        c.execute("DELETE FROM experiment_completion WHERE session_id=? AND student_id=?",
-                                  (sid, i))
-                rolls = {r["id"]: r["roll"] for r in sts}
-                names = lambda ids: ", ".join(rolls[i] for i in ids) or "none"
-                audit(u["id"], "manual_edit", f"session {sid}; added: {names(add)}; removed: {names(rem)}; "
-                                              f"late cleared: {names(clr)}", reason)
-                if s["status"] == "closed":
-                    archive_session(sid)   # keep the Backblaze record in step
-                st.rerun()
+    st.divider()
+    st.subheader("Modify or remove")
+    attendance_editor(s, u, dept)
+    edit_class_panel(s, u, dept)
+    delete_class_panel(s, u)
 
     with st.expander("Edit history (who changed what, and why)"):
         hist = q('SELECT a.ts AS "Time", COALESCE(u.name, \'System\') AS "By", a.action AS "Action", '

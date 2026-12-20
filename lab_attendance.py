@@ -2856,12 +2856,29 @@ def _record_counts(dept_id=None):
     return kinds.get("lab", 0), kinds.get("theory", 0), att, exp
 
 
-def clear_records(dept_id=None, clear_attempts=True, clear_audit=False):
+def _setup_counts(dept_id=None):
+    """(students, courses, experiments, batches) for one department or all."""
+    w, a = ("", ()) if dept_id is None else (" WHERE dept_id=?", (dept_id,))
+    st_n = q("SELECT COUNT(*) n FROM students" + w, a)[0]["n"]
+    co_n = q("SELECT COUNT(*) n FROM courses" + w, a)[0]["n"]
+    ex_n = q("SELECT COUNT(*) n FROM experiments WHERE course_id IN (SELECT id FROM courses" + w + ")", a)[0]["n"]
+    ba_n = q("SELECT COUNT(*) n FROM batches" + w, a)[0]["n"]
+    return st_n, co_n, ex_n, ba_n
+
+
+def clear_records(dept_id=None, clear_attempts=True, clear_audit=False, clear_setup=False):
     """Delete classes, attendance entries and experiment records. dept_id=None means every department.
-    Students, courses, batches, staff and settings are never touched."""
+    With clear_setup the students (and PINs), courses, experiments and batches go too. Staff, programmes,
+    semesters, departments and settings are never touched."""
+    if clear_setup:
+        clear_attempts = True      # lock-out counters refer to student numbers that will no longer exist
     with db() as c:
         if dept_id is None:
-            c.execute("TRUNCATE experiment_completion, attendance, sessions RESTART IDENTITY")
+            if clear_setup:
+                c.execute("TRUNCATE experiment_completion, attendance, sessions, teacher_batches, experiments, "
+                          "batches, students, courses RESTART IDENTITY")
+            else:
+                c.execute("TRUNCATE experiment_completion, attendance, sessions RESTART IDENTITY")
             if clear_attempts:
                 c.execute("DELETE FROM attempts")
             if clear_audit:
@@ -2874,6 +2891,13 @@ def clear_records(dept_id=None, clear_attempts=True, clear_audit=False):
             if clear_attempts:
                 c.execute("DELETE FROM attempts WHERE kind IN ('student','code') "
                           "AND ref IN (SELECT id FROM students WHERE dept_id=?)", (dept_id,))
+            if clear_setup:
+                c.execute("DELETE FROM teacher_batches WHERE dept_id=?", (dept_id,))
+                c.execute("DELETE FROM experiments WHERE course_id IN (SELECT id FROM courses WHERE dept_id=?)",
+                          (dept_id,))
+                c.execute("DELETE FROM courses WHERE dept_id=?", (dept_id,))
+                c.execute("DELETE FROM batches WHERE dept_id=?", (dept_id,))
+                c.execute("DELETE FROM students WHERE dept_id=?", (dept_id,))
 
 
 def delete_cloud_records(dept_id=None):
@@ -2905,8 +2929,8 @@ def clear_records_panel():
         if msg:
             st.success(msg)
         st.warning("This permanently deletes lab and theory classes, their attendance entries and their experiment "
-                   "records. Students and their PINs, courses, experiments, batches, staff and settings are kept. "
-                   "It cannot be undone, so save a backup first.")
+                   "records. Students and their PINs, courses, experiments, batches and staff are kept unless you "
+                   "tick the setup option below. It cannot be undone, so save a backup first.")
         deps = q("SELECT id, name FROM departments ORDER BY name")
         opts = [None] + [d["id"] for d in deps]
         names = {d["id"]: d["name"] for d in deps}
@@ -2918,9 +2942,18 @@ def clear_records_panel():
         c2.metric("Theory classes", th_n)
         c3.metric("Attendance entries", att_n)
         c4.metric("Experiment records", exp_n)
-        if not (lab_n or th_n):
-            st.info("There are no classes to delete here.")
+        stu_n, cou_n, exp_def_n, bat_n = _setup_counts(scope)
+        if not (lab_n or th_n or stu_n or cou_n or bat_n):
+            st.info("There is nothing to delete here.")
             return
+        if not (lab_n or th_n):
+            st.info("There are no classes or attendance records left here. What remains is the setup below: "
+                    "students, courses, experiments and batches.")
+        d1, d2, d3, d4 = st.columns(4)
+        d1.metric("Students", stu_n)
+        d2.metric("Courses", cou_n)
+        d3.metric("Experiments", exp_def_n)
+        d4.metric("Batches", bat_n)
 
         st.markdown("**Step 1. Save a backup**")
         if st.button("Prepare a backup file to download", key="clr_prep"):
@@ -2932,6 +2965,9 @@ def clear_records_panel():
         auto_b2 = st.checkbox("Also back up to Backblaze automatically before deleting (deletion stops if it fails)",
                               value=True, key="clr_b2") if has_b2 else False
         st.markdown("**Step 2. Choose the details**")
+        setup_clr = st.checkbox("Also delete the setup: students (with their PINs), courses, experiments and "
+                                "batches (counted above). You will have to import and add them again.",
+                                value=False, key="clr_setup")
         att_clr = st.checkbox("Also clear the PIN and class-code lock-out counters", value=True, key="clr_att")
         aud_clr = False
         if scope is None:
@@ -2948,7 +2984,10 @@ def clear_records_panel():
         why = st.text_input("Reason (required)", key=f"clr_why_{n}", placeholder="For example: start of new academic year")
         word = st.text_input(f"Type {CONFIRM_WORD} to confirm", key=f"clr_word_{n}")
         if st.button("Delete the records permanently", type="primary", key="clr_go"):
-            if not saved:
+            if not (lab_n or th_n) and not setup_clr:
+                st.error("There are no classes to delete. Tick 'Also delete the setup' to remove the students, "
+                         "courses, experiments and batches.")
+            elif not saved:
                 st.error("Please save a backup and tick the box first.")
             elif not why.strip():
                 st.error("A reason is required.")
@@ -2961,7 +3000,7 @@ def clear_records_panel():
                     except Exception as e:
                         st.error(f"The automatic backup failed, so nothing was deleted: {b2_explain(e)}")
                         return
-                clear_records(scope, att_clr, aud_clr)
+                clear_records(scope, att_clr, aud_clr, setup_clr)
                 gone, cloud_err = 0, ""
                 if cloud_clr:
                     try:
@@ -2971,13 +3010,17 @@ def clear_records_panel():
                 where = "all departments" if scope is None else names[scope]
                 audit(u["id"], "records_cleared",
                       f"scope: {where}; {lab_n} lab and {th_n} theory classes, {att_n} attendance entries, "
-                      f"{exp_n} experiment records removed; cloud files deleted: {gone}", why)
+                      f"{exp_n} experiment records removed"
+                      + (f"; setup deleted: {stu_n} students, {cou_n} courses, {exp_def_n} experiments, "
+                         f"{bat_n} batches" if setup_clr else "") + f"; cloud files deleted: {gone}", why)
                 for k in ("open_session", "clr_bk"):
                     st.session_state.pop(k, None)
                 st.session_state.clr_nonce = n + 1
                 st.session_state.lab_clear_msg = (
                     f"Done ({where}): {lab_n} lab and {th_n} theory classes, {att_n} attendance entries and "
                     f"{exp_n} experiment records were deleted"
+                    + (f"; also {stu_n} students, {cou_n} courses, {exp_def_n} experiments and {bat_n} batches"
+                       if setup_clr else "")
                     + (f", and {gone} Backblaze files." if cloud_clr and not cloud_err else ".")
                     + (f" The Backblaze files could not be deleted: {cloud_err}" if cloud_err else ""))
                 st.rerun()

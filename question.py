@@ -3963,7 +3963,7 @@ P_LIBRARY = "📖 Department Library"
 P_SURVEY = "📋 Feedback Survey"
 P_NAAC = "📑 NAAC Evidence"
 P_LOCKER = "🗄️ Evidence Locker"
-P_LAB = "🔬 Lab Attendance"
+P_LAB = "📋 Attendance"
 TEACHER_PAGES.add(P_NAAC)
 TEACHER_PAGES.add(P_LOCKER)
 TEACHER_PAGES.add(P_LAB)
@@ -11114,11 +11114,11 @@ def render_mentoring(store, user):
 # APP — Departmental Assessment & Grading Portal - entry point.   Run:  streamlit run question.py
 # ======================================================================
 def render_lab(user, dept):
-    """Lab attendance page. The portal's faculty login is the only login: we hand the signed-in
+    """Attendance page (lab and theory classes). The portal's faculty login is the only login: we hand the signed-in
     teacher/admin and the department's faculty list to lab_attendance.py."""
-    banner(tr("🔬 Lab Attendance"), tr("Rotating-QR attendance and experiment records"))
+    banner(tr("📋 Attendance"), tr("Lab and theory class attendance, experiment records and reports"))
     if _lab is None:
-        st.error(trf("Lab attendance is not available: {0}", _lab_import_error))
+        st.error(trf("Attendance is not available: {0}", _lab_import_error))
         st.info(tr("Add lab_attendance.py next to this file and bcrypt, psycopg2-binary and qrcode[pil] to requirements.txt."))
         return
     teachers = _load()["teachers"].get(slugify(dept), {})

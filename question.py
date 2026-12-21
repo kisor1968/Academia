@@ -11227,6 +11227,7 @@ if __name__ == "__main__":
                 P_CREATOR, P_TESTS, P_ROSTER, P_UPLOAD, P_EVAL, P_ANALYTICS, P_LAB,
             ]))
             nav_groups.append((tr("🏢 Department Management"), "department", [
+                P_LIBRARY, P_MENTOR, P_GRIEVANCE, P_SURVEY, P_EPORTFOLIO, P_EVENTS,
                 P_LOCKER, P_NAAC,
             ]))
         if user is not None and is_admin(user):

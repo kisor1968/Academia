@@ -52,6 +52,12 @@ except Exception as _e:                # missing package/file: only the Lab page
     _lab = None
     _lab_import_error = str(_e)
 
+try:                                   # College ERP lives in its own file (erp.py)
+    import erp as _erp
+except Exception as _e:                # missing package/file: only the ERP page is affected
+    _erp = None
+    _erp_import_error = str(_e)
+
 ss = st.session_state
 
 
@@ -1297,6 +1303,8 @@ BN = {
     "Copied {0} files ({1:.1f} MB). {2} more files are waiting.": "{0}টি ফাইল কপি হয়েছে ({1:.1f} MB)। আরও {2}টি ফাইল অপেক্ষায়।",
     "Recent problems copying to Google Drive": "Google Drive-এ কপি করার সাম্প্রতিক সমস্যা",
     "VISITORS": "দর্শনার্থী",
+    "🗂️ College ERP": "🗂️ কলেজ ERP",
+    "Student enrolment, semester results and exports": "শিক্ষার্থী ভর্তি, সেমিস্টারের ফলাফল ও রপ্তানি",
     "Thank you for visiting Academia!": "Academia-তে আসার জন্য ধন্যবাদ!",
 }
 
@@ -3967,6 +3975,8 @@ P_LAB = "📋 Attendance"
 TEACHER_PAGES.add(P_NAAC)
 TEACHER_PAGES.add(P_LOCKER)
 TEACHER_PAGES.add(P_LAB)
+P_ERP = "🗂️ College ERP"
+TEACHER_PAGES.add(P_ERP)
 
 
 VISITOR_KEY = "stats/visitors"
@@ -11268,6 +11278,21 @@ def render_lab(user, dept):
     })
 
 
+def render_erp(user, dept):
+    """College ERP page. erp.py gets the portal's login, department and storage; it has none of its own."""
+    banner(tr("🗂️ College ERP"), tr("Student enrolment, semester results and exports"))
+    if _erp is None:
+        st.error(trf("College ERP is not available: {0}", _erp_import_error))
+        st.info(tr("Add erp.py next to this file and openpyxl to requirements.txt."))
+        return
+    _erp.render({
+        "username": user["username"], "is_admin": is_admin(user),
+        "dept": dept, "slug": slugify(dept), "departments": DEPARTMENTS, "slugify": slugify,
+        "stretch": STRETCH, "backend": backend(), "lock": _LOCK, "now": now_str, "audit": audit,
+        "font": lambda: _register_font()[0],
+    })
+
+
 if __name__ == "__main__":
     st.session_state.setdefault("lang", DEFAULT_LANGUAGE)
     apply_theme()
@@ -11299,7 +11324,7 @@ if __name__ == "__main__":
             pages.append(P_LOGIN)
         else:
             if can_manage(user, dept):
-                pages += [P_CREATOR, P_TESTS, P_ROSTER, P_UPLOAD, P_EVAL, P_ANALYTICS, P_LOCKER, P_NAAC, P_LAB, P_STOCK]
+                pages += [P_CREATOR, P_TESTS, P_ROSTER, P_UPLOAD, P_EVAL, P_ANALYTICS, P_LOCKER, P_NAAC, P_LAB, P_STOCK, P_ERP]
             if is_admin(user):
                 pages.append(P_ADMIN)
             pages.append(P_ACCOUNT)
@@ -11363,7 +11388,7 @@ if __name__ == "__main__":
             ]))
             nav_groups.append((tr("🏢 Department Management"), "department", [
                 P_LIBRARY, P_STOCK, P_MENTOR, P_GRIEVANCE, P_SURVEY, P_EPORTFOLIO, P_EVENTS,
-                P_LOCKER, P_NAAC,
+                P_LOCKER, P_NAAC, P_ERP,
             ]))
         if user is not None and is_admin(user):
             nav_groups.append((tr("🛡️ Administration"), "admin", [P_ADMIN]))
@@ -11479,6 +11504,8 @@ if __name__ == "__main__":
                 render_events(store, user)
             elif page == P_LAB:
                 render_lab(user, dept)
+            elif page == P_ERP:
+                render_erp(user, dept)
     except StorageError as e:
         st.error(trf("💾 Storage problem: {0}", e))
         st.info(tr("Check the Supabase keys in Secrets and the setup SQL (Admin Console → Storage & Backup → Test connection)."))

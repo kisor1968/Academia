@@ -1,12 +1,29 @@
 """Departmental portal - notice board: faculty post, everyone in the department reads."""
 from html import escape
+from urllib.parse import quote
 
 import streamlit as st
 
 from portal.i18n import tr
+from portal.translations_bn import BN
 from portal.storage_backends import _LOCK, backend, now, now_str
 from portal.auth import audit, can_manage
 from portal.ui import STRETCH, banner
+
+
+BN.setdefault("📲 Share on WhatsApp", "📲 হোয়াটসঅ্যাপে শেয়ার করুন")
+
+
+def whatsapp_link(dept, notice):
+    """Opens WhatsApp with the notice typed in; the teacher picks the group and presses send."""
+    body = notice["body"]
+    if len(body) > 700:                  # very long links may fail to open
+        body = body[:700].rstrip() + "…"
+    parts = [f"📌 {dept}", f"*{notice['title']}*", body]
+    url = getattr(getattr(st, "context", None), "url", None)      # portal address, on newer Streamlit
+    if url:
+        parts.append(url)
+    return "https://wa.me/?text=" + quote("\n\n".join(parts), safe="")
 
 
 def _key(store):
@@ -77,6 +94,8 @@ def render_notices(store, user):
                     info += f" · {tr('Expired')}"
             st.caption(info)
             if manage:
+                if not r["expires"] or r["expires"] >= today:
+                    st.link_button(tr("📲 Share on WhatsApp"), whatsapp_link(store.dept, r))
                 sure = st.checkbox(tr("Confirm deletion"), key=f"notice_sure_{r['id']}")
                 if st.button(tr("🗑️ Delete"), key=f"notice_del_{r['id']}", disabled=not sure):
                     delete_notice(store, r["id"], user)

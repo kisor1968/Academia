@@ -114,6 +114,13 @@ TEACHER_PAGES.add(P_LOCKER)
 TEACHER_PAGES.add(P_LAB)
 P_FACULTY = "👤 Faculty Profile"
 TEACHER_PAGES.add(P_FACULTY)
+P_ERP = "🏫 College ERP"
+TEACHER_PAGES.add(P_ERP)
+BN.update({
+    "🏫 College ERP": "🏫 কলেজ ইআরপি",
+    "UG/PG enrolment and CBCS/NEP results": "ইউজি/পিজি ভর্তি এবং CBCS/NEP ফলাফল",
+    "College ERP is not available: {0}": "কলেজ ইআরপি পাওয়া যাচ্ছে না: {0}",
+})
 BN.update({
     "👤 Faculty Profile": "👤 শিক্ষক প্রোফাইল",
     "Publications, seminars attended, projects and more": "প্রকাশনা, সেমিনারে অংশগ্রহণ, প্রকল্প ও আরও অনেক কিছু",

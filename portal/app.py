@@ -29,6 +29,7 @@ from portal.ui import (
     P_ANALYTICS,
     P_CARD,
     P_CREATOR,
+    P_ERP,
     P_EVAL,
     P_FACULTY,
     P_FAQ,
@@ -72,6 +73,7 @@ from portal.views.eportfolio import render_eportfolio
 from portal.views.events import _ev_get_certificate, render_events
 from portal.views.lab import _lab, render_lab
 from portal.views.faculty_profile_page import render_faculty_profile
+from portal.views.erp_page import render_erp
 
 
 def main():
@@ -105,7 +107,7 @@ def main():
             pages.append(P_LOGIN)
         else:
             if can_manage(user, dept):
-                pages += [P_CREATOR, P_TESTS, P_ROSTER, P_UPLOAD, P_EVAL, P_ANALYTICS, P_LOCKER, P_NAAC, P_LAB, P_FACULTY, P_STOCK]
+                pages += [P_CREATOR, P_TESTS, P_ROSTER, P_UPLOAD, P_EVAL, P_ANALYTICS, P_LOCKER, P_NAAC, P_LAB, P_FACULTY, P_STOCK, P_ERP]
             if is_admin(user):
                 pages.append(P_ADMIN)
             pages.append(P_ACCOUNT)
@@ -165,7 +167,7 @@ def main():
             ]))
         if user is not None and can_manage(user, dept):
             nav_groups.append((tr("👨‍🏫 Faculty Workspace"), "faculty", [
-                P_CREATOR, P_TESTS, P_ROSTER, P_UPLOAD, P_EVAL, P_ANALYTICS, P_LAB, P_FACULTY,
+                P_CREATOR, P_TESTS, P_ROSTER, P_UPLOAD, P_EVAL, P_ANALYTICS, P_LAB, P_FACULTY, P_ERP,
             ]))
             nav_groups.append((tr("🏢 Department Management"), "department", [
                 P_LIBRARY, P_STOCK, P_MENTOR, P_GRIEVANCE, P_SURVEY, P_EPORTFOLIO, P_EVENTS,
@@ -287,6 +289,8 @@ def main():
                 render_lab(user, dept)
             elif page == P_FACULTY:
                 render_faculty_profile(user, dept)
+            elif page == P_ERP:
+                render_erp(user, dept)
     except StorageError as e:
         st.error(trf("💾 Storage problem: {0}", e))
         st.info(tr("Check the Supabase keys in Secrets and the setup SQL (Admin Console → Storage & Backup → Test connection)."))
